@@ -699,6 +699,12 @@ pub struct RepoFinding {
     pub source_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_evidence: Option<FindingMatchEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_references: Vec<NugetAdvisoryProjectRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_references_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_ranges: Vec<String>,
     pub state: RepoFindingState,
     pub intel: Option<RepoFindingIntel>,
     pub review_state: ReviewState,
@@ -775,8 +781,10 @@ pub struct RepoOverview {
     pub findings: Vec<RepoFinding>,
     pub scan_history: Vec<RepoScanRun>,
     pub overview: RepoOverviewMetadata,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nuget_projects: Vec<NugetProject>,
+    #[serde(default)]
+    pub nuget_project_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nuget_advisories: Option<NugetAdvisorySummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -788,6 +796,15 @@ pub struct NugetProject {
     pub resolution_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum NugetDeclarationStatus {
+    Resolved,
+    NoAdvisoryMatch,
+    PossibleMatch,
+    Unevaluated,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub struct NugetDeclaration {
@@ -795,6 +812,125 @@ pub struct NugetDeclaration {
     pub requirement: Option<String>,
     pub requirement_path: Option<String>,
     pub conditional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_framework: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluation_status: Option<NugetDeclarationStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unevaluated_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum NugetReferenceStatus {
+    Confirmed,
+    Possible,
+    Unevaluated,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum NugetVersionOverlap {
+    AllPermitted,
+    SomePermitted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NugetAdvisoryProjectRef {
+    pub project_path: String,
+    pub status: NugetReferenceStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_framework: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap: Option<NugetVersionOverlap>,
+    pub requirement: Option<String>,
+    pub requirement_path: Option<String>,
+    pub conditional: bool,
+    pub resolved_version: Option<String>,
+    pub resolution_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unevaluated_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NugetAdvisoryMatch {
+    pub advisory_id: String,
+    pub package_name: String,
+    pub severity: Severity,
+    pub title: Option<String>,
+    pub source_url: Option<String>,
+    pub affected_ranges: Vec<String>,
+    pub fix_versions: Vec<String>,
+    pub confirmed_project_count: u32,
+    pub possible_project_count: u32,
+    pub unevaluated_project_count: u32,
+    pub projects: Vec<NugetAdvisoryProjectRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_references_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NugetAdvisoryReport {
+    pub advisory_check_available: bool,
+    pub advisory_check_error: Option<String>,
+    pub total_projects: u32,
+    pub resolved_projects: u32,
+    pub declaration_only_projects: u32,
+    pub checked_declarations: u32,
+    pub unevaluated_declarations: u32,
+    pub confirmed_advisory_count: u32,
+    pub possible_advisory_count: u32,
+    pub possible_declaration_count: u32,
+    pub truncated: bool,
+    pub advisories: Vec<NugetAdvisoryMatch>,
+}
+
+impl NugetAdvisoryReport {
+    pub(crate) fn omitted_possible_count(&self) -> u32 {
+        self.possible_advisory_count.saturating_sub(
+            self.advisories
+                .iter()
+                .filter(|advisory| advisory.possible_project_count > 0)
+                .count() as u32,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NugetAdvisorySummary {
+    pub advisory_check_available: bool,
+    pub advisory_check_error: Option<String>,
+    pub total_projects: u32,
+    pub resolved_projects: u32,
+    pub declaration_only_projects: u32,
+    pub checked_declarations: u32,
+    pub unevaluated_declarations: u32,
+    pub confirmed_advisory_count: u32,
+    pub possible_advisory_count: u32,
+    pub possible_declaration_count: u32,
+    pub reviewable_advisory_count: u32,
+    pub truncated: bool,
+    pub preview: Vec<NugetAdvisoryPreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NugetAdvisoryPreview {
+    pub advisory_id: String,
+    pub package_name: String,
+    pub severity: Severity,
+    pub title: Option<String>,
+    pub possible_project_count: u32,
+    pub unevaluated_project_count: u32,
+    pub project_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -962,6 +1098,8 @@ pub struct ReviewFilters {
     pub scan_resolved_run_ids: Vec<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_in_scan_run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1048,6 +1186,8 @@ pub struct ReviewPage {
     pub group_counts: ReviewGroupCounts,
     pub revision: u64,
     pub review_summary: Option<ReviewSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_possible_advisories: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1201,6 +1341,7 @@ pub struct ArtifactFindings {
 #[serde(rename_all = "snake_case")]
 pub enum FindingMatchKind {
     Unverified,
+    DeclaredRange,
     Cpe,
     NestedWorkflow,
     LocalInstallation,
@@ -1215,6 +1356,7 @@ impl FindingMatchKind {
         matches!(
             self,
             Self::Unverified
+                | Self::DeclaredRange
                 | Self::Cpe
                 | Self::NestedWorkflow
                 | Self::LocalInstallation

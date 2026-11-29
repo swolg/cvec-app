@@ -10,15 +10,127 @@ import type {
 
 const STALE_GRACE_MS = 15 * 60 * 60 * 1000;
 
+export interface CoverageWarningGroup {
+  kind: "missing_nuget_resolution" | "unverified_nuget_resolution" | "unavailable_submodule" | "other";
+  title: string;
+  detail: string | null;
+  items: string[];
+}
+
+export interface CoverageWarningSummary {
+  total: number;
+  summaryLine: string;
+  groups: CoverageWarningGroup[];
+}
+
+const MISSING_NUGET_RE =
+  /^NuGet dependency coverage for (.+) requires (?:a resolved packages\.lock\.json|packages\.lock\.json or a current project\.assets\.json for this project directory)\.?$/;
+const UNVERIFIED_NUGET_RE =
+  /^NuGet dependency coverage for (.+) could not be verified from (.+) \((.+)\)\. Run restore or provide packages\.lock\.json\.?$/;
+const UNAVAILABLE_SUBMODULE_RE = /^Submodule contents are unavailable at (.+?)\.?$/;
+
+function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return count === 1 ? singular : plural;
+}
+
 export function formatCoverageWarning(warning: string, sourceType: RepoSourceType): string {
   // Saved scans use both forms. Preserve their original scope evidence.
-  const missingNuget = /^NuGet dependency coverage for (.+) requires (?:a resolved packages\.lock\.json|packages\.lock\.json or a current project\.assets\.json for this project directory)\.?$/.exec(warning);
+  const missingNuget = MISSING_NUGET_RE.exec(warning);
   if (!missingNuget) return warning;
 
   const action = sourceType === "github"
     ? "A checked-in NuGet lockfile, a local restore, or a build SBOM can supply resolved versions."
     : "Run dotnet restore in a local checkout and scan it again.";
   return `Resolved NuGet versions are unavailable for ${missingNuget[1]}. ${action}`;
+}
+
+export function summarizeCoverageWarnings(
+  warnings: readonly string[] | undefined,
+  sourceType: RepoSourceType,
+): CoverageWarningSummary {
+  const list = warnings ?? [];
+  const missingNugetPaths: string[] = [];
+  const unverifiedNugetItems: string[] = [];
+  const unavailableSubmodules: string[] = [];
+  const otherWarnings: string[] = [];
+
+  for (const warning of list) {
+    const missingNuget = MISSING_NUGET_RE.exec(warning);
+    if (missingNuget) {
+      missingNugetPaths.push(missingNuget[1]);
+      continue;
+    }
+    const unverifiedNuget = UNVERIFIED_NUGET_RE.exec(warning);
+    if (unverifiedNuget) {
+      unverifiedNugetItems.push(`${unverifiedNuget[1]} (${unverifiedNuget[2]}: ${unverifiedNuget[3]})`);
+      continue;
+    }
+    const submodule = UNAVAILABLE_SUBMODULE_RE.exec(warning);
+    if (submodule) {
+      unavailableSubmodules.push(submodule[1]);
+      continue;
+    }
+    otherWarnings.push(formatCoverageWarning(warning, sourceType));
+  }
+
+  const groups: CoverageWarningGroup[] = [];
+  const summaryParts: string[] = [];
+
+  if (missingNugetPaths.length) {
+    const count = missingNugetPaths.length;
+    summaryParts.push(`${count} .NET ${pluralize(count, "project")} without lockfile`);
+    groups.push({
+      kind: "missing_nuget_resolution",
+      title: `${count} .NET ${pluralize(count, "project")} without lockfile or restore`,
+      detail: sourceType === "github"
+        ? "Resolved NuGet versions are unavailable without a checked-in packages.lock.json, a local restore, or a build SBOM."
+        : "Run dotnet restore in a local checkout and scan again to resolve exact and transitive versions.",
+      items: missingNugetPaths,
+    });
+  }
+
+  if (unverifiedNugetItems.length) {
+    const count = unverifiedNugetItems.length;
+    summaryParts.push(`${count} unverified .NET ${pluralize(count, "project")}`);
+    groups.push({
+      kind: "unverified_nuget_resolution",
+      title: `${count} .NET ${pluralize(count, "project")} with unreadable restore metadata`,
+      detail: "Run dotnet restore or regenerate packages.lock.json and scan again.",
+      items: unverifiedNugetItems,
+    });
+  }
+
+  if (unavailableSubmodules.length) {
+    const count = unavailableSubmodules.length;
+    summaryParts.push(`${count} unavailable ${pluralize(count, "submodule")}`);
+    groups.push({
+      kind: "unavailable_submodule",
+      title: `${count} unavailable Git ${pluralize(count, "submodule")}`,
+      detail: "Submodule contents were not present in the scanned tree, so dependencies inside them could not be verified.",
+      items: unavailableSubmodules,
+    });
+  }
+
+  if (otherWarnings.length) {
+    const count = otherWarnings.length;
+    summaryParts.push(`${count} other coverage ${pluralize(count, "notice")}`);
+    groups.push({
+      kind: "other",
+      title: `${count} other coverage ${pluralize(count, "notice")}`,
+      detail: null,
+      items: otherWarnings,
+    });
+  }
+
+  return {
+    total: list.length,
+    summaryLine: summaryParts.join(" · "),
+    groups,
+  };
+}
+
+export function hasCompleteScanCoverage(scan: RepoScanRun): boolean {
+  return scan.evidenceComplete === true && !scan.coverageWarnings?.length;
 }
 
 export function deriveRepositoryMonitoring(
@@ -65,8 +177,11 @@ export function deriveRepositoryMonitoring(
   if (repo.sourceType === "github" && repo.lastRemoteCommitSha && !(latestScan?.sourceRevision ?? repo.lastSuccessfulSourceRevision)) {
     return { state: "unknown", reason: "The stored scan does not contain comparable source-revision evidence.", lastSuccessfulScanAt, latestAttemptAt };
   }
-  if (repo.coverageIncomplete || lastSuccessfulScan?.coverageWarnings?.length) {
-    return { state: "coverage_incomplete", reason: "Some dependency inputs could not be verified. See the coverage details for this repository.", lastSuccessfulScanAt, latestAttemptAt };
+  if (repo.coverageIncomplete || (lastSuccessfulScan && !hasCompleteScanCoverage(lastSuccessfulScan))) {
+    const reason = lastSuccessfulScan && lastSuccessfulScan.evidenceComplete !== true
+      ? "This scan has incomplete historical evidence. See the coverage details for this repository."
+      : "Some dependency inputs could not be verified. See the coverage details for this repository.";
+    return { state: "coverage_incomplete", reason, lastSuccessfulScanAt, latestAttemptAt };
   }
   if (repo.lastScanStatus === "completed" || latestScan?.status === "completed") {
     return { state: "current", reason: "The latest locally recorded scan completed successfully.", lastSuccessfulScanAt, latestAttemptAt };

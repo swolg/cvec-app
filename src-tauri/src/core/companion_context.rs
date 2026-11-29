@@ -15,7 +15,8 @@ use crate::core::companion::{
 };
 use crate::core::db::{ChatFindingCounts, ChatScan, ChatScanEvidence, Database};
 use crate::core::models::{
-    RepoFinding, RepoFindingState, RepoPackage, RepoRecord, RepoSourceType, ScanRunStatus,
+    FindingMatchKind, NugetReferenceStatus, RepoFinding, RepoFindingState, RepoPackage, RepoRecord,
+    RepoSourceType, ScanRunStatus,
 };
 use crate::Error;
 
@@ -1152,7 +1153,15 @@ fn finding_evidence(
     scan: Option<&ChatScan>,
     priority: u32,
 ) -> RankedEvidence {
-    let mut payload = serde_json::to_value(finding).unwrap_or_else(|_| serde_json::json!({}));
+    let mut payload = if finding
+        .match_evidence
+        .as_ref()
+        .is_some_and(|evidence| evidence.kind == FindingMatchKind::DeclaredRange)
+    {
+        declared_finding_payload(finding)
+    } else {
+        serde_json::to_value(finding).unwrap_or_else(|_| serde_json::json!({}))
+    };
     if let (Some(fields), Some(scan)) = (payload.as_object_mut(), scan) {
         fields.insert(
             "scanCompletedAt".into(),
@@ -1186,6 +1195,46 @@ fn finding_evidence(
         },
         source,
     }
+}
+
+fn declared_finding_payload(finding: &RepoFinding) -> serde_json::Value {
+    let statuses = [
+        NugetReferenceStatus::Possible,
+        NugetReferenceStatus::Unevaluated,
+        NugetReferenceStatus::Confirmed,
+    ];
+    let mut references = Vec::new();
+    for status in statuses {
+        // Reserve space for each status within the chat context byte budget.
+        let mut remaining = 3 * 1024;
+        for reference in finding
+            .project_references
+            .iter()
+            .filter(|item| item.status == status)
+        {
+            let Ok(value) = serde_json::to_value(reference) else {
+                continue;
+            };
+            let size = value.to_string().len() + 1;
+            if size <= remaining {
+                references.push(value);
+                remaining -= size;
+            }
+        }
+    }
+    serde_json::json!({
+        "advisoryId": finding.advisory_id,
+        "packageName": finding.package_name,
+        "declaredRequirement": finding.package_version.as_deref().map(|value| bounded_text(value, 512)),
+        "severity": finding.severity,
+        "title": finding.title,
+        "sourceUrl": finding.source_url,
+        "matchEvidence": finding.match_evidence,
+        "advisoryFixVersions": finding.fix_version.as_deref().map(|value| bounded_text(value, 512)),
+        "affectedRanges": finding.affected_ranges.iter().take(8).map(|value| bounded_text(value, 256)).collect::<Vec<_>>(),
+        "projectReferences": references,
+        "projectReferencesTruncated": finding.project_references_truncated || references.len() < finding.project_references.len(),
+    })
 }
 
 fn package_evidence(
@@ -1965,6 +2014,7 @@ fn context_instructions() -> Vec<String> {
         "Cite material security claims using the exact form [source:<catalog-id>] and only ids present in sources.".into(),
         "Distinguish observed scan evidence, observed source evidence, inference, and missing evidence.".into(),
         "When matchEvidence.bundledTool is present, identify the enclosing npm package. Treat componentFixVersion as the fixed version of the Go component and explain that remediation depends on an updated npm tool binary.".into(),
+        "A finding with matchEvidence.kind declared_range describes a NuGet manifest requirement. Use projectReferences to distinguish possible matches, unevaluated requirements, and confirmed resolved versions.".into(),
         "Do not claim a vulnerability is fixed or unreachable without a matching verified scan and adequate source evidence.".into(),
         "If context is omitted, stale, scan-only, or insufficient, say so and name the evidence needed next.".into(),
     ]

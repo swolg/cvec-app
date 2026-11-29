@@ -17,6 +17,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { openExternalUrl } from "@/lib/api";
 import { companionSearchMentions, companionSourceDetail } from "@/lib/companionApi";
 import { companionStore, useCompanionRepositoryState, type CompanionSendPreview } from "@/lib/companionState";
+import { isDeclaredNugetFingerprint } from "@/lib/findingMatch";
 import type { CompanionCitation, CompanionMention, CompanionSourceDetail, ContextAttachmentKind, FindingChatRequest, ProviderConnectionSnapshot, RepositoryChatScanStatus, RepoSummary } from "@/lib/types";
 
 export { visibleUserPrompt } from "@/components/chat/ChatTimeline";
@@ -81,6 +82,7 @@ export function RepositoryChat(props: RepositoryChatProps) {
   useEffect(() => { setMode(requestedMode); }, [props.analysisRequestKey, props.findingRequest, requestedMode]);
   const focus = props.findingRequest;
   const focusId = focus && (focus.scanRunId ? ["scan", focus.scanRunId, focus.fingerprint].join(":") : focus.fingerprint);
+  const fixFinding = isDeclaredNugetFingerprint(focus?.fingerprint) ? undefined : focus;
   useEffect(() => {
     if (mode !== "analysis" || !focusId) return;
     const repositoryId = props.repository.id;
@@ -99,7 +101,7 @@ export function RepositoryChat(props: RepositoryChatProps) {
       {mode === "analysis" ? <RepositoryAnalysisChat {...props} /> : null}
     </div>
     <div role="tabpanel" id={`${modeId}-panel-fix`} aria-labelledby={`${modeId}-tab-fix`} hidden={mode !== "fix"} className={mode === "fix" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-      {mode === "fix" ? <Suspense fallback={<Spinner label="Loading fix workspace" />}><FixWorkspace key={props.repository.id} repository={props.repository} findingRequest={props.findingRequest} onOpenFinding={props.onOpenFinding} model={model?.id ?? null} modelLabel={model?.displayName ?? "Default model"} effort={(useRepositorySelection ? selection?.effort : state.selectedEffort) ?? null} connectionId={connectionId ?? ""}
+      {mode === "fix" ? <Suspense fallback={<Spinner label="Loading fix workspace" />}><FixWorkspace key={props.repository.id} repository={props.repository} findingRequest={fixFinding} onOpenFinding={props.onOpenFinding} model={model?.id ?? null} modelLabel={model?.displayName ?? "Default model"} effort={(useRepositorySelection ? selection?.effort : state.selectedEffort) ?? null} connectionId={connectionId ?? ""}
         providerReady={Boolean(connectionReady(connection) && (connection?.connection.id !== "codex_default" || state.account?.signedIn !== false))} connections={state.connections} selectionLoading={chat?.selectionLoading ?? false}
         onSelectModel={(connectionId, modelId) => { void companionStore.selectRepositoryConnection(props.repository.id, connectionId, modelId, false).catch((cause) => props.onError(errorMessage(cause))); }}
         onEffortChange={(effort) => companionStore.setRepositoryEffort(props.repository.id, effort)} onOpenSettings={props.onOpenAiConnections}
@@ -365,6 +367,9 @@ function RepositoryAnalysisChat({ scanStatus, contextStatus = "ready", repositor
     {findingRequest ? <ContextChip wrap label={[
       findingRequest.advisoryId,
       [findingRequest.packageName, findingRequest.installedVersion].filter(Boolean).join(" "),
+      isDeclaredNugetFingerprint(findingRequest.fingerprint)
+        ? ["Declared", findingRequest.declaredRequirement].filter(Boolean).join(" ")
+        : null,
       findingRequest.scanRunId ? "Scan #" + findingRequest.scanRunId : "Scan unavailable",
       findingRequest.scanRunId && completedScanId && findingRequest.scanRunId !== completedScanId ? "Historical evidence" : null,
     ].filter(Boolean).join(" · ")} onRemove={() => {

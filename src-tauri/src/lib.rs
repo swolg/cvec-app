@@ -138,6 +138,7 @@ pub fn run() {
             commands::bootstrap,
             commands::get_snapshot,
             commands::get_repo_overview,
+            commands::list_repository_nuget_projects,
             commands::get_repo_scan_comparison,
             commands::list_repository_assets,
             commands::list_artifact_scans,

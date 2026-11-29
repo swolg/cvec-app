@@ -56,7 +56,8 @@ import {
   skipOnboarding,
   updateVulnerabilityDb,
 } from "@/lib/api";
-import { allReviewViews, DEFAULT_TABLE_PRESENTATION, loadReviewViews, reviewQuery, saveReviewViews } from "@/lib/reviewViews";
+import { allReviewViews, DEFAULT_DECLARED_TABLE_PRESENTATION, DEFAULT_TABLE_PRESENTATION, loadReviewViews, reviewQuery, saveReviewViews } from "@/lib/reviewViews";
+import { isDeclaredNugetFingerprint } from "@/lib/findingMatch";
 import {
   WorkspaceHistory,
   normalizeWorkspace,
@@ -801,10 +802,16 @@ function App() {
   function handleOpenRepositoryReview({ origin, ...request }: ReviewOpenRequest) {
     const fingerprint = request.remediationGroup ? undefined : request.findingFingerprint;
     const { resolvedInScanRunId } = request;
+    const declaredOnly = request.declaredOnly ?? isDeclaredNugetFingerprint(fingerprint);
     const query = resolvedInScanRunId !== undefined ? reviewQuery({
       repoIds: [request.repositoryId],
       scannerStates: ["resolved"],
       resolvedInScanRunId,
+    }) : declaredOnly ? reviewQuery({
+      repoIds: [request.repositoryId],
+      declaredOnly: true,
+      fingerprint,
+      packages: fingerprint ? [] : request.packageIdentity ? [request.packageIdentity] : [],
     }) : reviewQuery({
       repoIds: [request.repositoryId],
       // An exact finding remains addressable if its state changes after
@@ -815,9 +822,9 @@ function App() {
       packageIdentity:request.installedPackage??null,
     });
     const context: WorkspaceContext = {
-      viewId: resolvedInScanRunId === undefined ? "all-open" : `scan-resolution:${resolvedInScanRunId}`,
+      viewId: resolvedInScanRunId !== undefined ? `scan-resolution:${resolvedInScanRunId}` : declaredOnly ? "possible-declared" : "all-open",
       reviewQuery: query,
-      reviewPresentation: DEFAULT_TABLE_PRESENTATION,
+      reviewPresentation: declaredOnly ? DEFAULT_DECLARED_TABLE_PRESENTATION : DEFAULT_TABLE_PRESENTATION,
       selectedKey: request.findingFingerprint || request.remediationGroup?.preferredFingerprint ? `${request.repositoryId}:${request.findingFingerprint ?? request.remediationGroup?.preferredFingerprint}` : undefined,
       ephemeralReviewContext: true,
       remediationGroup: request.remediationGroup,

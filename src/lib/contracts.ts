@@ -3,6 +3,7 @@ import { isSeverity } from "./types";
 import type {
   ArtifactFindings,
   ArtifactScan,
+  NugetProject,
   CompanionAccountStatus,
   CompanionCachedThreadSnapshot,
   CompanionConversationIndex,
@@ -97,6 +98,7 @@ export function parseReviewPage(value: unknown): ReviewPage {
   }
   page.items.forEach(parseReviewFinding);
   if (!isNonNegativeInteger(page.revision)) throw new Error("Malformed Review revision payload");
+  if (page.omittedPossibleAdvisories !== undefined && !isNonNegativeInteger(page.omittedPossibleAdvisories)) throw new Error("Malformed omitted advisory count");
   return value as ReviewPage;
 }
 
@@ -105,6 +107,9 @@ export function parseReviewFinding(value: unknown): ReviewFinding {
   const finding = object(item.finding, "Review finding");
   if (typeof item.repoId !== "number" || typeof item.repoName !== "string" || typeof finding.fingerprint !== "string" || typeof finding.advisoryId !== "string" || !["unreviewed", "reviewed", "snoozed"].includes(String(item.reviewState)) || !Array.isArray(item.priorityReasons)) throw new Error("Malformed Review finding payload");
   validateFindingMatchEvidence(finding.matchEvidence);
+  validateOptionalProjectReferences(finding.projectReferences);
+  if (finding.projectReferencesTruncated !== undefined && typeof finding.projectReferencesTruncated !== "boolean") throw new Error("Malformed finding project references");
+  validateOptionalStringList(finding.affectedRanges, "Finding affected ranges");
   return value as ReviewFinding;
 }
 
@@ -210,31 +215,110 @@ export function parseRepoOverview(value: unknown): RepoOverview {
       throw new Error("Malformed Repository finding payload");
     }
     validateFindingMatchEvidence(finding.matchEvidence);
+    validateOptionalProjectReferences(finding.projectReferences);
+    if (finding.projectReferencesTruncated !== undefined && typeof finding.projectReferencesTruncated !== "boolean") throw new Error("Malformed finding project references");
+    validateOptionalStringList(finding.affectedRanges, "Finding affected ranges");
   }
   for (const key of ["latestScan", "previousScan"] as const) {
     if (detail[key] !== null) parseRepoScan(detail[key]);
   }
   for (const scan of detail.scanHistory) parseRepoScan(scan);
-  if (detail.nugetProjects !== undefined) {
-    if (!Array.isArray(detail.nugetProjects)) throw new Error("Malformed .NET projects payload");
-    for (const raw of detail.nugetProjects) {
-      const project = object(raw, ".NET project");
-      if (typeof project.path !== "string" || !Array.isArray(project.frameworks) ||
-        !project.frameworks.every((framework) => typeof framework === "string") || !Array.isArray(project.declarations)) {
-        throw new Error("Malformed .NET project payload");
-      }
-      stringOrNull(project.resolutionPath, "NuGet resolution path");
-      for (const item of project.declarations) {
-        const declaration = object(item, "NuGet declaration");
-        if (typeof declaration.name !== "string" || typeof declaration.conditional !== "boolean") {
-          throw new Error("Malformed NuGet declaration payload");
-        }
-        stringOrNull(declaration.requirement, "NuGet version requirement");
-        stringOrNull(declaration.requirementPath, "NuGet version requirement path");
-      }
-    }
+  if (detail.nugetProjectCount !== undefined && !isNonNegativeInteger(detail.nugetProjectCount)) throw new Error("Malformed .NET project count");
+  if (detail.nugetAdvisories !== undefined && detail.nugetAdvisories !== null) {
+    validateNugetAdvisorySummary(detail.nugetAdvisories);
   }
   return value as RepoOverview;
+}
+
+export function parseRepositoryNugetProjects(value: unknown): NugetProject[] {
+  if (!Array.isArray(value)) throw new Error("Malformed .NET projects payload");
+  for (const raw of value) {
+    const project = object(raw, ".NET project");
+    if (typeof project.path !== "string" || !Array.isArray(project.frameworks) ||
+      !project.frameworks.every((framework) => typeof framework === "string") || !Array.isArray(project.declarations)) {
+      throw new Error("Malformed .NET project payload");
+    }
+    stringOrNull(project.resolutionPath, "NuGet resolution path");
+    for (const item of project.declarations) {
+      const declaration = object(item, "NuGet declaration");
+      if (typeof declaration.name !== "string" || typeof declaration.conditional !== "boolean") {
+        throw new Error("Malformed NuGet declaration payload");
+      }
+      stringOrNull(declaration.requirement, "NuGet version requirement");
+      stringOrNull(declaration.requirementPath, "NuGet version requirement path");
+      if (declaration.targetFramework !== undefined) stringOrNull(declaration.targetFramework, "NuGet target framework");
+      if (declaration.resolvedVersion !== undefined) stringOrNull(declaration.resolvedVersion, "NuGet resolved version");
+      if (declaration.evaluationStatus !== undefined && declaration.evaluationStatus !== null &&
+        !["resolved", "no_advisory_match", "possible_match", "unevaluated"].includes(String(declaration.evaluationStatus))) {
+        throw new Error("Malformed NuGet declaration evaluation status");
+      }
+      if (declaration.unevaluatedReason !== undefined) stringOrNull(declaration.unevaluatedReason, "NuGet declaration unevaluated reason");
+    }
+  }
+  return value as NugetProject[];
+}
+
+function validateNugetAdvisorySummary(value: unknown): void {
+  const report = object(value, "NuGet advisory report");
+  if (typeof report.advisoryCheckAvailable !== "boolean" || typeof report.truncated !== "boolean") {
+    throw new Error("Malformed NuGet advisory report payload");
+  }
+  stringOrNull(report.advisoryCheckError, "NuGet advisory check error");
+  for (const key of [
+    "totalProjects",
+    "resolvedProjects",
+    "declarationOnlyProjects",
+    "checkedDeclarations",
+    "unevaluatedDeclarations",
+    "confirmedAdvisoryCount",
+    "possibleAdvisoryCount",
+    "possibleDeclarationCount",
+    "reviewableAdvisoryCount",
+  ] as const) {
+    if (!isNonNegativeInteger(report[key])) throw new Error("Malformed NuGet advisory report counts");
+  }
+  if (!Array.isArray(report.preview)) throw new Error("Malformed NuGet advisory preview");
+  for (const raw of report.preview) {
+    const advisory = object(raw, "NuGet advisory preview");
+    if (typeof advisory.advisoryId !== "string" || typeof advisory.packageName !== "string" || !isSeverity(advisory.severity)) {
+      throw new Error("Malformed NuGet advisory preview");
+    }
+    stringOrNull(advisory.title, "NuGet advisory title");
+    stringOrNull(advisory.projectPath, "NuGet project path");
+    for (const key of ["possibleProjectCount", "unevaluatedProjectCount"] as const) {
+      if (!isNonNegativeInteger(advisory[key])) throw new Error("Malformed NuGet advisory project counts");
+    }
+  }
+}
+
+function validateNugetProjectRef(rawProject: unknown): void {
+  const ref = object(rawProject, "NuGet project reference");
+  if (typeof ref.projectPath !== "string" || typeof ref.conditional !== "boolean" ||
+    !["confirmed", "possible", "unevaluated"].includes(String(ref.status))) {
+    throw new Error("Malformed NuGet project reference payload");
+  }
+  if (ref.overlap !== undefined && ref.overlap !== null && !["all_permitted", "some_permitted"].includes(String(ref.overlap))) {
+    throw new Error("Malformed NuGet version overlap");
+  }
+  for (const key of ["requirement", "requirementPath", "resolvedVersion", "resolutionPath"] as const) {
+    stringOrNull(ref[key], "NuGet project reference");
+  }
+  if (ref.targetFramework !== undefined) stringOrNull(ref.targetFramework, "NuGet target framework");
+  if (ref.findingFingerprint !== undefined) stringOrNull(ref.findingFingerprint, "NuGet project finding fingerprint");
+  if (ref.unevaluatedReason !== undefined) stringOrNull(ref.unevaluatedReason, "NuGet project unevaluated reason");
+}
+
+function validateOptionalProjectReferences(value: unknown): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) throw new Error("Malformed finding project references");
+  for (const rawProject of value) validateNugetProjectRef(rawProject);
+}
+
+function validateOptionalStringList(value: unknown, label: string): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
+    throw new Error(`Malformed ${label}`);
+  }
 }
 
 export function parseDependencyPage(value: unknown): DependencyPage {

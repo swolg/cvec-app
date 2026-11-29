@@ -617,6 +617,9 @@ fn map_repo_finding(row: &Row<'_>) -> rusqlite::Result<RepoFinding> {
         match_evidence: row
             .get::<_, Option<String>>("match_evidence_json")?
             .and_then(|value| serde_json::from_str(&value).ok()),
+        project_references: Vec::new(),
+        project_references_truncated: false,
+        affected_ranges: Vec::new(),
         state: parse_finding_state(row.get_ref("scanner_state")?.as_str()?),
         intel: None,
         review_state: ReviewState::Unreviewed,
@@ -1020,6 +1023,15 @@ impl Database {
         reopened: u32,
     ) -> Result<ReviewPage, Error> {
         let revision = Self::read_data_revisions(connection)?.review;
+        if query.filters.declared_only == Some(true) {
+            return self.list_declared_review_findings_on(
+                connection,
+                query,
+                selected,
+                loaded_rows,
+                revision,
+            );
+        }
         let signature = signature(query)?;
         let terms = query_ordering(query)?;
         let cursor=query.cursor.as_ref().map(|raw| {
@@ -1189,6 +1201,7 @@ impl Database {
             group_counts,
             revision,
             review_summary,
+            omitted_possible_advisories: None,
         })
     }
     pub(super) fn review_summary_on(
@@ -1331,6 +1344,22 @@ impl Database {
         );
         let mut connection = self.connect()?;
         let transaction = connection.transaction()?;
+        if fingerprint.starts_with(DECLARED_NUGET_FINGERPRINT_PREFIX) {
+            let item = declared_review_finding_detail_on(
+                &transaction,
+                repo_id,
+                fingerprint,
+                evidence_scan_run_id,
+            )?
+            .ok_or_else(|| {
+                Error::App(
+                    "Finding evidence changed. Refresh this view before opening its details."
+                        .into(),
+                )
+            })?;
+            transaction.commit()?;
+            return Ok(item);
+        }
         let mut item = transaction
             .query_row(
                 &format!(
@@ -1355,8 +1384,202 @@ impl Database {
         item.finding.intel = json
             .and_then(|j| serde_json::from_str::<super::super::models::AdvisoryDetails>(&j).ok())
             .map(|d| repo_finding_intel_from_advisory_details(&d));
+        attach_nuget_project_references(
+            &transaction,
+            repo_id,
+            evidence_scan_run_id,
+            &mut item.finding,
+        )?;
         transaction.commit()?;
         Ok(item)
+    }
+
+    fn list_declared_review_findings_on(
+        &self,
+        connection: &Connection,
+        query: &ReviewQuery,
+        selected: Option<&str>,
+        loaded_rows: Option<u32>,
+        revision: u64,
+    ) -> Result<ReviewPage, Error> {
+        use super::super::models::{NugetAdvisoryReport, ReviewDirection};
+        const MAX_RESTORED_ROWS: usize = 2_000;
+        const MIN_SELECTION_LOOKAHEAD: usize = 300;
+        let query_sig = signature(query)?;
+        let offset = match query.cursor.as_deref() {
+            None => 0usize,
+            Some(raw) => {
+                let parsed: DeclaredCursor = raw
+                    .strip_prefix("d1:")
+                    .and_then(|payload| serde_json::from_str(payload).ok())
+                    .ok_or_else(|| Error::App("review cursor is invalid".into()))?;
+                if parsed.revision != revision || parsed.query != query_sig {
+                    return Err(Error::App(
+                        "REVIEW_CURSOR_STALE: Review results changed. Reload this view to continue."
+                            .into(),
+                    ));
+                }
+                parsed.offset
+            }
+        };
+
+        let mut stmt = connection.prepare(
+            r#"
+            SELECT r.id, r.name, r.source_type, s.id, s.finished_at, s.nuget_advisories_json
+            FROM repos r
+            JOIN scan_runs s ON s.id = (
+                SELECT id FROM scan_runs
+                WHERE repo_id = r.id AND status = 'completed'
+                ORDER BY started_at DESC, id DESC LIMIT 1
+            )
+            WHERE r.is_active = 1 AND s.nuget_advisories_json IS NOT NULL
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+
+        let filters = &query.filters;
+        let search = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase);
+        let mut all_items = Vec::new();
+        let mut omitted_possible_advisories = 0u32;
+        for row in rows {
+            let (repo_id, repo_name, source_type_raw, scan_run_id, scanned_at, json) = row?;
+            if !filters.repo_ids.is_empty() && !filters.repo_ids.contains(&repo_id) {
+                continue;
+            }
+            let repo_source_type = RepoSourceType::parse(&source_type_raw);
+            if !filters.source_types.is_empty() && !filters.source_types.contains(&repo_source_type)
+            {
+                continue;
+            }
+            if !filters.scan_run_ids.is_empty() && !filters.scan_run_ids.contains(&scan_run_id) {
+                continue;
+            }
+            let Ok(report) = serde_json::from_str::<NugetAdvisoryReport>(&json) else {
+                continue;
+            };
+            omitted_possible_advisories =
+                omitted_possible_advisories.saturating_add(report.omitted_possible_count());
+            for advisory in report.advisories {
+                if advisory.possible_project_count == 0 && advisory.unevaluated_project_count == 0 {
+                    continue;
+                }
+                let matches_project = search.as_deref().is_some_and(|needle| {
+                    advisory.projects.iter().any(|reference| {
+                        reference.project_path.to_ascii_lowercase().contains(needle)
+                            || reference
+                                .requirement_path
+                                .as_deref()
+                                .is_some_and(|path| path.to_ascii_lowercase().contains(needle))
+                    })
+                });
+                let item = declared_review_finding_from_advisory(
+                    repo_id,
+                    &repo_name,
+                    repo_source_type,
+                    scan_run_id,
+                    scanned_at.as_deref(),
+                    advisory,
+                    false,
+                );
+                if matches_declared_filters(
+                    &item,
+                    filters,
+                    search.as_deref().filter(|_| !matches_project),
+                ) {
+                    all_items.push(item);
+                }
+            }
+        }
+
+        let sort_orders = if query.sorts.is_empty() {
+            let default_dir = if matches!(query.sort, ReviewSort::Repository | ReviewSort::Package)
+            {
+                ReviewDirection::Asc
+            } else {
+                ReviewDirection::Desc
+            };
+            vec![(query.sort, default_dir)]
+        } else {
+            query
+                .sorts
+                .iter()
+                .map(|order| (order.field, order.direction))
+                .collect()
+        };
+        all_items.sort_by(|left, right| compare_declared_findings(left, right, &sort_orders));
+
+        let total = all_items.len() as u32;
+        let group_counts = review_group_counts(&all_items);
+        let page_size = query.page_size.unwrap_or(100) as usize;
+        let restore_rows = if offset == 0 {
+            page_size.max(
+                loaded_rows
+                    .unwrap_or_default()
+                    .min(MAX_RESTORED_ROWS as u32) as usize,
+            )
+        } else {
+            page_size
+        };
+        let mut limit_rows = restore_rows;
+        if offset == 0 {
+            if let Some(key) = selected {
+                if let Some((repo_raw, fp)) = key.split_once(':') {
+                    if let Ok(sel_repo) = repo_raw.parse::<i64>() {
+                        let fetch_limit = (restore_rows + page_size)
+                            .clamp(MIN_SELECTION_LOOKAHEAD, MAX_RESTORED_ROWS);
+                        if let Some(position) =
+                            all_items.iter().take(fetch_limit).position(|item| {
+                                item.repo_id == sel_repo && item.finding.fingerprint == fp
+                            })
+                        {
+                            limit_rows = restore_rows.max(position + 1).min(fetch_limit);
+                        }
+                    }
+                }
+            }
+        }
+        let end = offset.saturating_add(limit_rows).min(all_items.len());
+        let items = if offset < all_items.len() {
+            all_items[offset..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let next_cursor = if end < all_items.len() {
+            Some(format!(
+                "d1:{}",
+                serde_json::to_string(&DeclaredCursor {
+                    revision,
+                    query: query_sig,
+                    offset: end,
+                })?
+            ))
+        } else {
+            None
+        };
+        Ok(ReviewPage {
+            valid_until: None,
+            items,
+            next_cursor,
+            total,
+            group_counts,
+            revision,
+            review_summary: None,
+            omitted_possible_advisories: Some(omitted_possible_advisories),
+        })
     }
     pub fn companion_repository_findings(
         &self,
@@ -1377,4 +1600,383 @@ impl Database {
             })
             .collect()
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DeclaredCursor {
+    revision: u64,
+    query: u64,
+    offset: usize,
+}
+
+pub(super) const DECLARED_NUGET_FINGERPRINT_PREFIX: &str = "declared:nuget:";
+
+pub(crate) fn declared_finding_fingerprint(package_name: &str, advisory_id: &str) -> String {
+    format!(
+        "{DECLARED_NUGET_FINGERPRINT_PREFIX}{}|{}",
+        package_name.to_ascii_lowercase(),
+        advisory_id.to_ascii_lowercase()
+    )
+}
+
+fn declared_review_finding_from_advisory(
+    repo_id: i64,
+    repo_name: &str,
+    repo_source_type: RepoSourceType,
+    scan_run_id: i64,
+    scanned_at: Option<&str>,
+    advisory: super::super::models::NugetAdvisoryMatch,
+    include_project_details: bool,
+) -> ReviewFinding {
+    use super::super::models::{
+        FindingMatchEvidence, FindingMatchKind, NugetReferenceStatus, NugetVersionOverlap,
+    };
+
+    let fingerprint = declared_finding_fingerprint(&advisory.package_name, &advisory.advisory_id);
+    let mut declared_versions = std::collections::BTreeSet::new();
+    let mut primary_path: Option<String> = None;
+    let mut has_all_permitted = false;
+    let mut has_some_permitted = false;
+    for project in &advisory.projects {
+        if project.status != NugetReferenceStatus::Confirmed {
+            if include_project_details && primary_path.is_none() {
+                primary_path = Some(project.project_path.clone());
+            }
+            if let Some(req) = &project.requirement {
+                declared_versions.insert(req.clone());
+            }
+            match project.overlap {
+                Some(NugetVersionOverlap::AllPermitted) => has_all_permitted = true,
+                Some(NugetVersionOverlap::SomePermitted) => has_some_permitted = true,
+                None => {}
+            }
+        }
+    }
+    let package_version = match declared_versions.len() {
+        1 => declared_versions.into_iter().next(),
+        n if n > 1 => declared_versions
+            .into_iter()
+            .next()
+            .map(|first| format!("{first} (+{})", n - 1)),
+        _ => None,
+    };
+    let fix_version = (!advisory.fix_versions.is_empty()).then(|| advisory.fix_versions.join(", "));
+    let mut reasons = vec![format!("{} severity", advisory.severity.as_str())];
+    if has_all_permitted {
+        reasons.push("All permitted versions affected".into());
+    } else if has_some_permitted {
+        reasons.push("Some permitted versions affected".into());
+    } else if advisory.possible_project_count > 0 {
+        reasons.push("Possible match".into());
+    } else {
+        reasons.push("Declared requirement could not be evaluated".into());
+    }
+    if advisory.confirmed_project_count > 0 {
+        reasons.push(format!(
+            "Also confirmed in {} resolved {}",
+            advisory.confirmed_project_count,
+            if advisory.confirmed_project_count == 1 {
+                "project"
+            } else {
+                "projects"
+            }
+        ));
+    }
+    if fix_version.is_some() {
+        reasons.push("Fix available".into());
+    }
+
+    let project_references_truncated =
+        include_project_details && has_truncated_nuget_project_references(&advisory);
+    ReviewFinding {
+        advisory_severity: None,
+        repo_id,
+        repo_name: repo_name.to_owned(),
+        repo_source_type,
+        scan_run_id: Some(scan_run_id),
+        scanned_at: scanned_at.map(str::to_owned),
+        finding: RepoFinding {
+            fingerprint,
+            advisory_id: advisory.advisory_id,
+            package_name: advisory.package_name,
+            package_version,
+            package_type: Some("dotnet".into()),
+            package_url: None,
+            severity: advisory.severity,
+            fix_version,
+            title: advisory.title,
+            source_url: if include_project_details {
+                advisory.source_url
+            } else {
+                None
+            },
+            match_evidence: Some(FindingMatchEvidence {
+                kind: FindingMatchKind::DeclaredRange,
+                relative_path: primary_path,
+                bundled_tool: None,
+            }),
+            project_references: if include_project_details {
+                advisory.projects
+            } else {
+                Vec::new()
+            },
+            project_references_truncated,
+            affected_ranges: if include_project_details {
+                advisory.affected_ranges
+            } else {
+                Vec::new()
+            },
+            state: RepoFindingState::Open,
+            intel: None,
+            review_state: ReviewState::Unreviewed,
+            reviewed_at: None,
+            snooze_until: None,
+            review_note: None,
+        },
+        review_state: ReviewState::Unreviewed,
+        reviewed_at: None,
+        snooze_until: None,
+        review_note: None,
+        known_exploited: false,
+        ransomware_known: false,
+        material_change: None,
+        priority_reasons: reasons,
+    }
+}
+
+fn matches_declared_filters(
+    item: &ReviewFinding,
+    filters: &ReviewFilters,
+    search: Option<&str>,
+) -> bool {
+    if (!filters.scanner_states.is_empty()
+        && !filters.scanner_states.contains(&RepoFindingState::Open))
+        || (!filters.review_states.is_empty()
+            && !filters.review_states.contains(&ReviewState::Unreviewed))
+        || !filters.scan_change_run_ids.is_empty()
+        || !filters.scan_resolved_run_ids.is_empty()
+        || filters.resolved_in_scan_run_id.is_some()
+    {
+        return false;
+    }
+    if !filters.severities.is_empty() && !filters.severities.contains(&item.finding.severity) {
+        return false;
+    }
+    if let Some(fix_available) = filters.fix_available {
+        if item.finding.fix_version.is_some() != fix_available {
+            return false;
+        }
+    }
+    if let Some(fp) = &filters.fingerprint {
+        if item.finding.fingerprint != *fp {
+            return false;
+        }
+    }
+    if !filters.packages.is_empty()
+        && !filters
+            .packages
+            .iter()
+            .any(|pkg| pkg.eq_ignore_ascii_case(&item.finding.package_name))
+    {
+        return false;
+    }
+    if let Some(identity) = &filters.package_identity {
+        if !identity
+            .package_name
+            .eq_ignore_ascii_case(&item.finding.package_name)
+        {
+            return false;
+        }
+    }
+    if !filters.ecosystems.is_empty()
+        && !filters
+            .ecosystems
+            .iter()
+            .any(|eco| eco.eq_ignore_ascii_case("dotnet") || eco.eq_ignore_ascii_case("nuget"))
+    {
+        return false;
+    }
+    if filters.known_exploited == Some(true) || filters.ransomware_known == Some(true) {
+        return false;
+    }
+    if let Some(since) = &filters.changed_since {
+        if item.scanned_at.as_deref().unwrap_or("") < since.as_str() {
+            return false;
+        }
+    }
+    if let Some(needle) = search {
+        let matches = item
+            .finding
+            .advisory_id
+            .to_ascii_lowercase()
+            .contains(needle)
+            || item
+                .finding
+                .package_name
+                .to_ascii_lowercase()
+                .contains(needle)
+            || item.repo_name.to_ascii_lowercase().contains(needle)
+            || item
+                .finding
+                .title
+                .as_deref()
+                .is_some_and(|title| title.to_ascii_lowercase().contains(needle));
+        if !matches {
+            return false;
+        }
+    }
+    true
+}
+
+fn compare_declared_findings(
+    left: &ReviewFinding,
+    right: &ReviewFinding,
+    orders: &[(ReviewSort, super::super::models::ReviewDirection)],
+) -> std::cmp::Ordering {
+    use super::super::models::ReviewDirection;
+    use std::cmp::Ordering;
+
+    for &(field, direction) in orders {
+        let cmp = match field {
+            ReviewSort::Priority | ReviewSort::Severity => severity_rank(&left.finding.severity)
+                .cmp(&severity_rank(&right.finding.severity))
+                .then_with(|| {
+                    left.finding
+                        .fix_version
+                        .is_some()
+                        .cmp(&right.finding.fix_version.is_some())
+                }),
+            ReviewSort::Recent => left
+                .scanned_at
+                .as_deref()
+                .unwrap_or("")
+                .cmp(right.scanned_at.as_deref().unwrap_or("")),
+            ReviewSort::Repository => left
+                .repo_name
+                .to_ascii_lowercase()
+                .cmp(&right.repo_name.to_ascii_lowercase()),
+            ReviewSort::Package => left
+                .finding
+                .package_name
+                .to_ascii_lowercase()
+                .cmp(&right.finding.package_name.to_ascii_lowercase()),
+        };
+        let ordered = match direction {
+            ReviewDirection::Asc => cmp,
+            ReviewDirection::Desc => cmp.reverse(),
+        };
+        if ordered != Ordering::Equal {
+            return ordered;
+        }
+    }
+    severity_rank(&right.finding.severity)
+        .cmp(&severity_rank(&left.finding.severity))
+        .then_with(|| {
+            left.finding
+                .package_name
+                .to_ascii_lowercase()
+                .cmp(&right.finding.package_name.to_ascii_lowercase())
+        })
+        .then_with(|| {
+            left.finding
+                .advisory_id
+                .to_ascii_lowercase()
+                .cmp(&right.finding.advisory_id.to_ascii_lowercase())
+        })
+        .then_with(|| left.repo_id.cmp(&right.repo_id))
+}
+
+pub(super) fn declared_review_finding_detail_on(
+    connection: &Connection,
+    repo_id: i64,
+    fingerprint: &str,
+    scan_run_id: i64,
+) -> Result<Option<ReviewFinding>, Error> {
+    use super::super::models::NugetAdvisoryReport;
+    let row: Option<(String, String, Option<String>, Option<String>)> = connection
+        .query_row(
+            r#"
+            SELECT r.name, r.source_type, s.finished_at, s.nuget_advisories_json
+            FROM repos r
+            JOIN scan_runs s ON s.repo_id = r.id
+            WHERE r.id = ?1 AND s.id = ?2 AND r.is_active = 1 AND s.status = 'completed'
+            "#,
+            params![repo_id, scan_run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((repo_name, source_type_raw, scanned_at, Some(json))) = row else {
+        return Ok(None);
+    };
+    let Ok(report) = serde_json::from_str::<NugetAdvisoryReport>(&json) else {
+        return Ok(None);
+    };
+    let repo_source_type = RepoSourceType::parse(&source_type_raw);
+    for advisory in report.advisories {
+        if (advisory.possible_project_count > 0 || advisory.unevaluated_project_count > 0)
+            && declared_finding_fingerprint(&advisory.package_name, &advisory.advisory_id)
+                == fingerprint
+        {
+            return Ok(Some(declared_review_finding_from_advisory(
+                repo_id,
+                &repo_name,
+                repo_source_type,
+                scan_run_id,
+                scanned_at.as_deref(),
+                advisory,
+                true,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn attach_nuget_project_references(
+    connection: &Connection,
+    repo_id: i64,
+    scan_run_id: i64,
+    finding: &mut RepoFinding,
+) -> Result<(), Error> {
+    use super::super::models::NugetAdvisoryReport;
+    let json: Option<String> = connection
+        .query_row(
+            "SELECT nuget_advisories_json FROM scan_runs WHERE repo_id = ?1 AND id = ?2",
+            params![repo_id, scan_run_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(json) = json else {
+        return Ok(());
+    };
+    let Ok(report) = serde_json::from_str::<NugetAdvisoryReport>(&json) else {
+        return Ok(());
+    };
+    if let Some(advisory) = report.advisories.into_iter().find(|entry| {
+        entry
+            .package_name
+            .eq_ignore_ascii_case(&finding.package_name)
+            && entry.advisory_id.eq_ignore_ascii_case(&finding.advisory_id)
+    }) {
+        finding.project_references_truncated = has_truncated_nuget_project_references(&advisory);
+        finding.project_references = advisory.projects;
+        finding.affected_ranges = advisory.affected_ranges;
+    }
+    Ok(())
+}
+
+fn has_truncated_nuget_project_references(
+    advisory: &super::super::models::NugetAdvisoryMatch,
+) -> bool {
+    let project_count = u64::from(advisory.confirmed_project_count)
+        + u64::from(advisory.possible_project_count)
+        + u64::from(advisory.unevaluated_project_count);
+    advisory.project_references_truncated
+        || project_count
+            > advisory
+                .projects
+                .iter()
+                .map(|reference| (reference.status, reference.project_path.as_str()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len() as u64
 }

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { emptyRepoOverview, READY_SNAPSHOT } from "@/test/fixtures";
 import type { RepoScanRun } from "./types";
-import { deriveRepositoryMonitoring, formatCoverageWarning, RepositoryOverviewCache } from "./repositoryWorkspace";
+import { deriveRepositoryMonitoring, formatCoverageWarning, RepositoryOverviewCache, summarizeCoverageWarnings } from "./repositoryWorkspace";
 
 const completed: RepoScanRun = {
   id: 10, status: "completed", startedAt: "2026-08-15T08:00:00Z", finishedAt: "2026-08-15T08:01:00Z",
@@ -22,6 +22,55 @@ describe("repository workspace projections", () => {
     expect(formatCoverageWarning(original, "github")).toBe(github);
     expect(formatCoverageWarning(current, "local")).toContain("Run dotnet restore in a local checkout");
     expect(formatCoverageWarning("Could not read package metadata.", "github")).toBe("Could not read package metadata.");
+  });
+
+  it("groups repeated coverage warnings into concise categories without boilerplate duplication", () => {
+    const summary = summarizeCoverageWarnings(
+      [
+        "NuGet dependency coverage for TS3AudioBot/TS3AudioBot.csproj requires packages.lock.json or a current project.assets.json for this project directory.",
+        "NuGet dependency coverage for TS3ABotUnitTests/TS3ABotUnitTests.csproj requires packages.lock.json or a current project.assets.json for this project directory.",
+        "NuGet dependency coverage for TSLib/TSLib.csproj requires packages.lock.json or a current project.assets.json for this project directory.",
+        "Submodule contents are unavailable at TSLib/Submodule",
+        "NuGet dependency coverage for tools/Cli/Cli.csproj could not be verified from tools/Cli/obj/project.assets.json (stale asset file). Run restore or provide packages.lock.json.",
+        "Custom scanner gap.",
+      ],
+      "github",
+    );
+
+    expect(summary.total).toBe(6);
+    expect(summary.summaryLine).toBe(
+      "3 .NET projects without lockfile · 1 unverified .NET project · 1 unavailable submodule · 1 other coverage notice",
+    );
+    expect(summary.groups).toEqual([
+      {
+        kind: "missing_nuget_resolution",
+        title: "3 .NET projects without lockfile or restore",
+        detail: "Resolved NuGet versions are unavailable without a checked-in packages.lock.json, a local restore, or a build SBOM.",
+        items: [
+          "TS3AudioBot/TS3AudioBot.csproj",
+          "TS3ABotUnitTests/TS3ABotUnitTests.csproj",
+          "TSLib/TSLib.csproj",
+        ],
+      },
+      {
+        kind: "unverified_nuget_resolution",
+        title: "1 .NET project with unreadable restore metadata",
+        detail: "Run dotnet restore or regenerate packages.lock.json and scan again.",
+        items: ["tools/Cli/Cli.csproj (tools/Cli/obj/project.assets.json: stale asset file)"],
+      },
+      {
+        kind: "unavailable_submodule",
+        title: "1 unavailable Git submodule",
+        detail: "Submodule contents were not present in the scanned tree, so dependencies inside them could not be verified.",
+        items: ["TSLib/Submodule"],
+      },
+      {
+        kind: "other",
+        title: "1 other coverage notice",
+        detail: null,
+        items: ["Custom scanner gap."],
+      },
+    ]);
   });
 
   it("uses strict monitoring precedence and explains missing revision evidence", () => {

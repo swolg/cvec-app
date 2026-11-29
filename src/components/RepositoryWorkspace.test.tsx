@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -7,13 +7,14 @@ vi.mock("@/lib/api", () => ({
   getRepoScanComparison: vi.fn(),
   removeRemoteRepository: vi.fn(),
   listRepositoryAssets: vi.fn(),
+  listRepositoryNugetProjects: vi.fn(),
   listRepositoryDependencies: vi.fn(),
   listArtifactScans: vi.fn(),
   scanArtifact: vi.fn(),
   getArtifactFindings: vi.fn(),
 }));
 
-import { getArtifactFindings, getRepoOverview, getRepoScanComparison, listArtifactScans, listRepositoryAssets, listRepositoryDependencies, scanArtifact } from "@/lib/api";
+import { getArtifactFindings, getRepoOverview, getRepoScanComparison, listArtifactScans, listRepositoryAssets, listRepositoryDependencies, listRepositoryNugetProjects, scanArtifact } from "@/lib/api";
 import type { DependencyPage, RepoAsset, RepoFinding, RepoOverview, RepoPackage, RepoScanRun, RepoSummary } from "@/lib/types";
 import { createEvidenceReads, EvidenceReadsContext } from "@/lib/revisionReadCache";
 import { RepositoryDependencies } from "./RepositoryDependencies";
@@ -68,6 +69,7 @@ describe("RepositoryWorkspace", () => {
   beforeEach(() => {
     vi.stubGlobal("ResizeObserver", TestResizeObserver);
     vi.mocked(getRepoOverview).mockReset();
+    vi.mocked(listRepositoryNugetProjects).mockReset().mockResolvedValue([]);
     vi.mocked(listRepositoryAssets).mockReset().mockResolvedValue([]);
     vi.mocked(listRepositoryDependencies).mockReset();
   });
@@ -151,12 +153,19 @@ describe("RepositoryWorkspace", () => {
   it("shows .NET declarations from an unresolved GitHub scan alongside its inventory", async () => {
     const selected = repo(211, "dotnet-project", "github");
     const overview = detail(selected);
-    overview.nugetProjects = [{
+    overview.overview = {
+      ...overview.overview,
+      packageCount: 0,
+      latestCompletedScan: { ...overview.overview.latestCompletedScan!, packageCount: 0 },
+    };
+    overview.latestScan = { ...overview.latestScan!, packageCount: 0 };
+    overview.nugetProjectCount = 1;
+    vi.mocked(listRepositoryNugetProjects).mockResolvedValue([{
       path: "src/Example.csproj",
       frameworks: ["net8.0"],
       declarations: [{ name: "Example.Lib", requirement: "2.3.4", requirementPath: "Directory.Packages.props", conditional: false }],
       resolutionPath: null,
-    }];
+    }]);
     vi.mocked(getRepoOverview).mockResolvedValue(overview);
     vi.mocked(listRepositoryDependencies).mockResolvedValue({
       items: [], total: 0, revision: 0, inventoryCount: 0, affectedCount: 0,
@@ -165,12 +174,260 @@ describe("RepositoryWorkspace", () => {
     const onOpenReview = vi.fn();
     render(<RepositoryWorkspace isScanning={false} repos={[selected]} selectedRepoId={selected.id} scannerReady schedule="off" onSelectRepo={() => {}} onSnapshot={() => {}} onScanRepo={async () => {}} onError={() => {}} onOpenReview={onOpenReview} />);
     fireEvent.click(await screen.findByRole("tab", { name: "Dependencies" }));
-    expect(screen.getByRole("heading", { name: ".NET projects" })).toBeInTheDocument();
+    expect(listRepositoryNugetProjects).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /Open Coverage/ }));
+    expect(await screen.findByRole("heading", { name: ".NET projects" })).toBeInTheDocument();
+    expect(listRepositoryNugetProjects).toHaveBeenCalledWith(selected.id, selected.id * 10);
     expect(screen.getByText("src/Example.csproj")).toBeInTheDocument();
     expect(screen.getByText("Example.Lib")).toBeInTheDocument();
     expect(screen.getByText("Directory.Packages.props")).toBeInTheDocument();
     expect(screen.getByText("Declarations only")).toBeInTheDocument();
     expect(onOpenReview).not.toHaveBeenCalled();
+  });
+
+  it("shows possible and unevaluated NuGet advisories with accurate counts in Overview and Coverage", async () => {
+    const selected = repo(212, "dotnet-monorepo", "local");
+    const overview = detail(selected, "Example.Library");
+    overview.findings = [{
+      ...finding("fp-api-1", "Example.Library"),
+      advisoryId: "GHSA-example-0001",
+      packageVersion: "1.1.0",
+      packageType: "dotnet",
+      packageUrl: "pkg:nuget/Example.Library@1.1.0",
+    }];
+    overview.nugetProjectCount = 2;
+    vi.mocked(listRepositoryNugetProjects).mockResolvedValue([
+      {
+        path: "src/Api/Api.csproj",
+        frameworks: ["net8.0"],
+        declarations: [{
+          name: "Example.Library",
+          requirement: "[1.0.0,2.0.0)",
+          requirementPath: "Directory.Packages.props",
+          conditional: false,
+          resolvedVersion: "1.1.0",
+          evaluationStatus: "resolved",
+        }],
+        resolutionPath: "src/Api/packages.lock.json",
+      },
+      {
+        path: "tools/Worker/Worker.csproj",
+        frameworks: ["net8.0"],
+        declarations: [{
+          name: "Example.Library",
+          requirement: "[1.0.0,2.0.0)",
+          requirementPath: "Directory.Packages.props",
+          conditional: false,
+          resolvedVersion: null,
+          evaluationStatus: "possible_match",
+        }],
+        resolutionPath: null,
+      },
+    ]);
+    overview.nugetAdvisories = {
+      advisoryCheckAvailable: true,
+      advisoryCheckError: null,
+      totalProjects: 2,
+      resolvedProjects: 1,
+      declarationOnlyProjects: 1,
+      checkedDeclarations: 1,
+      unevaluatedDeclarations: 1,
+      confirmedAdvisoryCount: 1,
+      possibleAdvisoryCount: 1,
+      possibleDeclarationCount: 1,
+      truncated: false,
+      reviewableAdvisoryCount: 2,
+      preview: [{
+        advisoryId: "GHSA-example-0001",
+        packageName: "Example.Library",
+        severity: "HIGH",
+        title: "Fixture advisory",
+        possibleProjectCount: 1,
+        unevaluatedProjectCount: 0,
+        projectPath: "tools/Worker/Worker.csproj",
+      }, {
+        advisoryId: "GHSA-example-0002",
+        packageName: "Example.Library",
+        severity: "HIGH",
+        title: "Fixture advisory",
+        possibleProjectCount: 0,
+        unevaluatedProjectCount: 1,
+        projectPath: "tools/Worker/Worker.csproj",
+      }],
+    };
+    vi.mocked(getRepoOverview).mockResolvedValue(overview);
+    vi.mocked(listRepositoryDependencies).mockResolvedValue({
+      items: [], total: 0, revision: 0, inventoryCount: 1, affectedCount: 1,
+      ecosystems: ["nuget"], nextCursor: null, scanRunId: selected.id * 10,
+    });
+    const onOpenReview = vi.fn();
+    render(<RepositoryWorkspace isScanning={false} repos={[selected]} selectedRepoId={selected.id} scannerReady schedule="off" onSelectRepo={() => {}} onSnapshot={() => {}} onScanRepo={async () => {}} onError={() => {}} onOpenReview={onOpenReview} />);
+
+    expect(await screen.findByText("1 affected · 1 possible advisory")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "NuGet declaration checks" })).not.toBeInTheDocument();
+    expect(screen.getByText("Confirmed findings and declared advisory checks from the latest scan.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Confirmed (1)" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Declared (1 possible)" }));
+    expect(screen.getByText("Confirmed findings and declared advisory checks from the latest scan.")).toBeInTheDocument();
+    const possible = screen.getByRole("button", { name: /GHSA-example-0001/ });
+    expect(within(possible).getByText("Possible match")).toBeInTheDocument();
+    expect(within(possible).getByText("tools/Worker/Worker.csproj")).toBeInTheDocument();
+    expect(within(screen.getByRole("button", { name: /GHSA-example-0002/ })).getByText("Could not evaluate")).toBeInTheDocument();
+    fireEvent.click(possible);
+    expect(onOpenReview).toHaveBeenCalledWith(expect.objectContaining({
+      repositoryId: selected.id,
+      packageIdentity: "Example.Library",
+      findingFingerprint: "declared:nuget:example.library|ghsa-example-0001",
+      declaredOnly: true,
+      origin: expect.objectContaining({ section: "overview" }),
+    }));
+
+    fireEvent.click(screen.getByRole("tab", { name: "Coverage" }));
+    expect(screen.queryByRole("heading", { name: "NuGet advisory checks" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Scan coverage" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Declaration advisory checks" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: ".NET projects" })).toBeInTheDocument();
+  });
+
+  it.each([false, undefined])("keeps a scan with evidenceComplete=%s from appearing complete in Coverage", async (evidenceComplete) => {
+    const selected = repo(212, "historical-report", "local");
+    const overview = detail(selected);
+    overview.overview.latestCompletedScan = { ...overview.overview.latestCompletedScan!, evidenceComplete, coverageWarnings: [] };
+    vi.mocked(getRepoOverview).mockResolvedValue(overview);
+    render(<RepositoryWorkspace isScanning={false} repos={[selected]} selectedRepoId={selected.id} scannerReady schedule="off" onSelectRepo={() => {}} onSnapshot={() => {}} onScanRepo={async () => {}} onError={() => {}} onOpenReview={() => {}} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Coverage details/ }));
+    const coverage = within(screen.getByRole("region", { name: "Scan coverage" }));
+    expect(coverage.getByText("Coverage incomplete")).toBeInTheDocument();
+    expect(coverage.getByText(/The stored scan evidence is incomplete/)).toBeInTheDocument();
+    expect(coverage.queryByText(/The latest scan recorded complete dependency evidence/)).not.toBeInTheDocument();
+  });
+
+  it("shows checked NuGet declarations in the single Overview findings card even with zero confirmed findings", async () => {
+    const selected = { ...repo(213, "dotnet-decl-only", "github"), openHigh: 0, newHigh: 0, status: "clean" as const };
+    const overview = detail(selected);
+    overview.findings = [];
+    overview.overview = {
+      ...overview.overview,
+      packageCount: 0,
+      affectedCount: 0,
+      openFindingCount: 0,
+      opportunityCount: 0,
+      opportunities: [],
+    };
+    overview.nugetAdvisories = {
+      advisoryCheckAvailable: true,
+      advisoryCheckError: null,
+      totalProjects: 1,
+      resolvedProjects: 0,
+      declarationOnlyProjects: 1,
+      checkedDeclarations: 2,
+      unevaluatedDeclarations: 1,
+      confirmedAdvisoryCount: 0,
+      possibleAdvisoryCount: 0,
+      possibleDeclarationCount: 0,
+      truncated: false,
+      reviewableAdvisoryCount: 0,
+      preview: [],
+    };
+    vi.mocked(getRepoOverview).mockResolvedValue(overview);
+    render(<RepositoryWorkspace isScanning={false} repos={[selected]} selectedRepoId={selected.id} scannerReady schedule="off" onSelectRepo={() => {}} onSnapshot={() => {}} onScanRepo={async () => {}} onError={() => {}} onOpenReview={() => {}} />);
+
+    expect(await screen.findByText(/0 of 1 \.NET project resolved · 1 declarations only · 2 direct declarations checked locally · 1 could not be evaluated/)).toBeInTheDocument();
+    expect(screen.getByText("No open findings in the scanned inventory.")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "NuGet declaration checks" })).not.toBeInTheDocument();
+  });
+
+  it("caps declared findings preview in Overview to 5 rows and opens Review on click", async () => {
+    const selected = { ...repo(214, "TS3AudioBot", "github"), openHigh: 0, newHigh: 0, status: "clean" as const };
+    const overview = detail(selected);
+    overview.findings = [];
+    const coverageWarnings = [
+      "NuGet dependency coverage for TS3AudioBot/TS3AudioBot.csproj requires packages.lock.json or a current project.assets.json for this project directory.",
+      "NuGet dependency coverage for TS3ABotUnitTests/TS3ABotUnitTests.csproj requires packages.lock.json or a current project.assets.json for this project directory.",
+      "NuGet dependency coverage for TSLib/TSLib.csproj requires packages.lock.json or a current project.assets.json for this project directory.",
+      "Submodule contents are unavailable at TSLib/Submodule",
+    ];
+    overview.overview = {
+      ...overview.overview,
+      packageCount: 676,
+      affectedCount: 0,
+      openFindingCount: 0,
+      opportunityCount: 0,
+      opportunities: [],
+      latestCompletedScan: { ...overview.overview.latestCompletedScan!, packageCount: 676, coverageWarnings },
+    };
+    overview.latestScan = { ...overview.latestScan!, packageCount: 676, coverageWarnings };
+    overview.nugetProjectCount = 3;
+    vi.mocked(listRepositoryNugetProjects).mockResolvedValue([
+      { path: "TS3AudioBot/TS3AudioBot.csproj", frameworks: ["net6.0"], declarations: [], resolutionPath: null },
+      { path: "TSLib/TSLib.csproj", frameworks: ["net6.0"], declarations: [], resolutionPath: null },
+      { path: "TS3ABotUnitTests/TS3ABotUnitTests.csproj", frameworks: ["net6.0"], declarations: [], resolutionPath: null },
+    ]);
+    const imageSharpPreview = Array.from({ length: 3 }, (_, index) => ({
+      advisoryId: `GHSA-img-${String(index + 1).padStart(4, "0")}`,
+      packageName: "SixLabors.ImageSharp",
+      severity: "HIGH" as const,
+      title: `ImageSharp issue ${index + 1}`,
+      possibleProjectCount: 1,
+      unevaluatedProjectCount: 0,
+      projectPath: "TS3AudioBot/TS3AudioBot.csproj",
+    }));
+    overview.nugetAdvisories = {
+      advisoryCheckAvailable: true,
+      advisoryCheckError: null,
+      totalProjects: 3,
+      resolvedProjects: 0,
+      declarationOnlyProjects: 3,
+      checkedDeclarations: 23,
+      unevaluatedDeclarations: 0,
+      confirmedAdvisoryCount: 0,
+      possibleAdvisoryCount: 17,
+      possibleDeclarationCount: 4,
+      truncated: true,
+      reviewableAdvisoryCount: 17,
+      preview: [{
+        advisoryId: "GHSA-5x46-gfkc-c284",
+        packageName: "LiteDB",
+        severity: "CRITICAL",
+        title: "LiteDB issue",
+        possibleProjectCount: 1,
+        unevaluatedProjectCount: 0,
+        projectPath: "TS3AudioBot/TS3AudioBot.csproj",
+      }, {
+        advisoryId: "GHSA-5crp-9r3c-p9vr",
+        packageName: "Newtonsoft.Json",
+        severity: "HIGH",
+        title: "Newtonsoft.Json issue",
+        possibleProjectCount: 2,
+        unevaluatedProjectCount: 0,
+        projectPath: null,
+      }, ...imageSharpPreview],
+    };
+    const onOpenReview = vi.fn();
+    vi.mocked(getRepoOverview).mockResolvedValue(overview);
+    render(<RepositoryWorkspace isScanning={false} repos={[selected]} selectedRepoId={selected.id} scannerReady schedule="off" onSelectRepo={() => {}} onSnapshot={() => {}} onScanRepo={async () => {}} onError={() => {}} onOpenReview={onOpenReview} />);
+
+    expect(await screen.findByText("Showing 5 of 17 declared advisory results")).toBeInTheDocument();
+    expect(screen.getByText("3 .NET projects without lockfile · 1 unavailable submodule")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /View all in Review/ })).not.toBeInTheDocument();
+    expect(screen.getByText("LiteDB issue")).toBeInTheDocument();
+    expect(screen.getByText("ImageSharp issue 3")).toBeInTheDocument();
+    expect(screen.queryByText("ImageSharp issue 4")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Open 17 in Review/ }));
+    expect(onOpenReview).toHaveBeenCalledWith(expect.objectContaining({
+      repositoryId: selected.id,
+      declaredOnly: true,
+      origin: expect.objectContaining({ section: "overview" }),
+    }));
+
+    fireEvent.click(screen.getByRole("button", { name: /Coverage details/ }));
+    expect(screen.getByText(/The NuGet report reached its size limit/)).toBeInTheDocument();
+    expect(screen.getByText("3 .NET projects without lockfile or restore")).toBeInTheDocument();
+    expect(screen.getByText("1 unavailable Git submodule")).toBeInTheDocument();
+    expect(screen.getAllByText(/Resolved NuGet versions are unavailable without a checked-in packages\.lock\.json/)).toHaveLength(1);
+    expect(screen.getByText("TSLib/Submodule")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Declaration advisory checks" })).toBeInTheDocument();
   });
 
   it("loads product sources only in Source and updates them with repository evidence", async () => {

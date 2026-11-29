@@ -9,7 +9,7 @@ export function isSeverity(value: unknown): value is Severity {
 export type ScheduleInterval = "off" | "12h";
 export type ScanRunStatus = "running" | "completed" | "failed" | "unknown";
 export type RepoFindingState = "new" | "open" | "resolved";
-export type FindingMatchKind = "package_version" | "go_symbol" | "upstream" | "go_module" | "nested_workflow" | "local_installation" | "cpe" | "unverified";
+export type FindingMatchKind = "package_version" | "go_symbol" | "upstream" | "go_module" | "nested_workflow" | "local_installation" | "cpe" | "declared_range" | "unverified";
 export interface BundledToolEvidence {
   packageName: string | null;
   componentFixVersion: string | null;
@@ -82,6 +82,9 @@ export interface RepoFinding {
   title: string | null;
   sourceUrl: string | null;
   matchEvidence?: FindingMatchEvidence;
+  projectReferences?: NugetAdvisoryProjectRef[];
+  projectReferencesTruncated?: boolean;
+  affectedRanges?: string[];
   state: RepoFindingState;
   intel: RepoFindingIntel | null;
   reviewState: ReviewState;
@@ -266,6 +269,7 @@ export interface ReviewOpenRequest {
   packageIdentity?: string;
   installedPackage?:ReviewPackageIdentity;
   findingFingerprint?: string;
+  declaredOnly?: boolean;
   remediationGroup?: {
     packageName: string;
     packageUrl: string | null;
@@ -276,7 +280,7 @@ export interface ReviewOpenRequest {
   };
   origin?: {
     repositoryId: number;
-    section: "overview" | "dependencies" | "history" | "artifacts" | "chat" | "settings";
+    section: "overview" | "dependencies" | "coverage" | "history" | "artifacts" | "chat" | "settings";
     scrollAnchor?: string;
   };
 }
@@ -287,6 +291,7 @@ export interface FindingChatRequest {
   advisoryId: string;
   packageName: string;
   installedVersion: string | null;
+  declaredRequirement?: string | null;
   targetVersion: string | null;
   scanRunId: number | null;
   mode: "analysis" | "fix";
@@ -310,7 +315,8 @@ export interface RepoOverview {
   previousScan: RepoScanRun | null;
   findings: RepoFinding[];
   scanHistory: RepoScanRun[];
-  nugetProjects?: NugetProject[];
+  nugetProjectCount?: number;
+  nugetAdvisories?: NugetAdvisorySummary | null;
 }
 
 export interface NugetProject {
@@ -320,11 +326,60 @@ export interface NugetProject {
   resolutionPath: string | null;
 }
 
+export type NugetDeclarationStatus = "resolved" | "no_advisory_match" | "possible_match" | "unevaluated";
+
 export interface NugetDeclaration {
   name: string;
   requirement: string | null;
   requirementPath: string | null;
   conditional: boolean;
+  targetFramework?: string | null;
+  resolvedVersion?: string | null;
+  evaluationStatus?: NugetDeclarationStatus | null;
+  unevaluatedReason?: string | null;
+}
+
+export type NugetReferenceStatus = "confirmed" | "possible" | "unevaluated";
+export type NugetVersionOverlap = "all_permitted" | "some_permitted";
+
+export interface NugetAdvisoryProjectRef {
+  projectPath: string;
+  status: NugetReferenceStatus;
+  targetFramework?: string | null;
+  overlap?: NugetVersionOverlap | null;
+  requirement: string | null;
+  requirementPath: string | null;
+  conditional: boolean;
+  resolvedVersion: string | null;
+  resolutionPath: string | null;
+  findingFingerprint?: string | null;
+  unevaluatedReason?: string | null;
+}
+
+export interface NugetAdvisoryPreview {
+  advisoryId: string;
+  packageName: string;
+  severity: Severity;
+  title: string | null;
+  possibleProjectCount: number;
+  unevaluatedProjectCount: number;
+  projectPath: string | null;
+}
+
+export interface NugetAdvisorySummary {
+  advisoryCheckAvailable: boolean;
+  advisoryCheckError: string | null;
+  totalProjects: number;
+  resolvedProjects: number;
+  declarationOnlyProjects: number;
+  checkedDeclarations: number;
+  unevaluatedDeclarations: number;
+  confirmedAdvisoryCount: number;
+  possibleAdvisoryCount: number;
+  possibleDeclarationCount: number;
+  truncated: boolean;
+  reviewableAdvisoryCount: number;
+  preview: NugetAdvisoryPreview[];
 }
 
 export type CompanionRuntimePhase =
@@ -908,6 +963,7 @@ export interface ReviewFilters {
   scanChangeRunIds?: number[];
   scanResolvedRunIds?: number[];
   resolvedInScanRunId?: number;
+  declaredOnly?: boolean | null;
 }
 
 export interface ReviewQuery {
@@ -995,6 +1051,7 @@ export interface FindingRemediationProjection {
 }
 
 export interface ReviewPage {
+  omittedPossibleAdvisories?: number;
   validUntil?: string | null;
   items: ReviewFinding[];
   nextCursor: string | null;

@@ -4,6 +4,7 @@ import type {
   AppSnapshot,
   ArtifactFindings,
   ArtifactScan,
+  NugetProject,
   ArtifactScanKind,
   ExternalIntelDetail,
   ExternalIntelFeed,
@@ -28,7 +29,7 @@ import type {
   ScheduleInterval,
   FindingRemediationProjection,
 } from "./types";
-import { parseDependencyPage, parseReviewFinding, parseFindingRemediation, parseLocalEntityResults, parseRepoAssets, parseRepoOverview, parseRepoScanComparison, parseReviewPage } from "./contracts";
+import { parseDependencyPage, parseReviewFinding, parseFindingRemediation, parseLocalEntityResults, parseRepoAssets, parseRepoOverview, parseRepoScanComparison, parseRepositoryNugetProjects, parseReviewPage } from "./contracts";
 import { parseArtifactFindings, parseArtifactScan } from "./contracts";
 
 export async function bootstrap(): Promise<AppSnapshot> {
@@ -79,6 +80,10 @@ export async function getRepoOverview(repoId: number): Promise<RepoOverview> {
 
 export async function listRepositoryAssets(repoId: number): Promise<RepoAsset[]> {
   return parseRepoAssets(await invoke<unknown>("list_repository_assets", { repoId }), repoId);
+}
+
+export async function listRepositoryNugetProjects(repoId: number, scanRunId: number): Promise<NugetProject[]> {
+  return parseRepositoryNugetProjects(await invoke<unknown>("list_repository_nuget_projects", { repoId, scanRunId }));
 }
 
 export async function listArtifactScans(repoId: number): Promise<ArtifactScan[]> {

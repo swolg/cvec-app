@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -7,12 +6,36 @@ use serde_json::{json, Value};
 
 use super::inputs::{incomplete, is_project_input, ScanInputs, MAX_LOCKFILE_BYTES};
 use super::nuget_manifest::{is_package_id, legacy_packages, SharedManifests};
+use super::nuget_version::{parse_literal_requirement, NugetVersion};
 use crate::core::models::{NugetDeclaration, NugetProject};
 use crate::Error;
 
 const MAX_REPORTED_PROJECTS: usize = 100;
 const MAX_REPORTED_DECLARATIONS: usize = 2_000;
-type NugetPackages = BTreeSet<(String, String)>;
+type PackagePins = BTreeSet<PackagePin>;
+type NugetPackages = BTreeMap<Option<String>, PackagePins>;
+type TargetMatch<'a> = (&'a str, &'a PackagePins);
+type ProjectTargets<'a> = BTreeMap<&'a str, Option<TargetMatch<'a>>>;
+type ResolvedNugetPackages = BTreeMap<String, BTreeSet<ResolvedNugetVersion>>;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PackagePin {
+    name: String,
+    version: String,
+    requested: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ResolvedNugetVersion {
+    pub(super) version: String,
+    pub(super) target_framework: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct EvaluatedNugetProject {
+    pub(super) project: NugetProject,
+    pub(super) resolved_packages: ResolvedNugetPackages,
+}
 
 #[derive(Default)]
 pub(super) struct NugetCoverage {
@@ -29,6 +52,7 @@ struct LockedPackage {
     #[serde(rename = "type")]
     kind: String,
     resolved: Option<String>,
+    requested: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +84,7 @@ struct ProjectRestore {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestoreFramework {
+    target_alias: Option<String>,
     #[serde(default)]
     project_references: BTreeMap<PathBuf, Value>,
 }
@@ -82,6 +107,8 @@ pub(super) struct NugetResolution {
     pub(super) warnings: Vec<String>,
     pub(super) artifacts: Vec<Value>,
     pub(super) projects: Vec<NugetProject>,
+    pub(super) evaluated_projects: Vec<EvaluatedNugetProject>,
+    pub(super) report_truncated: bool,
 }
 
 impl NugetCoverage {
@@ -147,8 +174,17 @@ impl NugetCoverage {
                     }
                 }
             } else if name == "packages.config" {
-                let packages =
-                    legacy_packages(inputs, path).map(|packages| packages.into_iter().collect());
+                let packages = legacy_packages(inputs, path).map(|packages| {
+                    let pinned = packages
+                        .into_iter()
+                        .map(|(name, version)| PackagePin {
+                            name,
+                            version,
+                            requested: None,
+                        })
+                        .collect();
+                    BTreeMap::from([(None, pinned)])
+                });
                 let supplemental = native.then_some("cvec-nuget-packages-config");
                 match packages.ok().filter(|packages| {
                     self.catalog_packages(
@@ -177,15 +213,19 @@ impl NugetCoverage {
         let mut report_truncated = false;
         for (folder, projects) in projects {
             for project in &projects {
-                let mut details = shared.project(inputs, project).unwrap_or_else(|error| {
-                    resolution.warnings.push(error.to_string());
-                    NugetProject {
-                        path: project.display().to_string(),
-                        frameworks: Vec::new(),
-                        declarations: Vec::new(),
-                        resolution_path: None,
-                    }
-                });
+                let (mut details, declared_frameworks) =
+                    shared.project(inputs, project).unwrap_or_else(|error| {
+                        resolution.warnings.push(error.to_string());
+                        (
+                            NugetProject {
+                                path: project.display().to_string(),
+                                frameworks: Vec::new(),
+                                declarations: Vec::new(),
+                                resolution_path: None,
+                            },
+                            Vec::new(),
+                        )
+                    });
                 let named_lock = folder.join(format!(
                     "packages.{}.lock.json",
                     project.file_stem().unwrap_or_default().to_string_lossy()
@@ -222,12 +262,31 @@ impl NugetCoverage {
                         ));
                     }
                 }
+                let mut resolved_packages = ResolvedNugetPackages::new();
                 if let Some((path, packages)) = resolved {
-                    let missing = details.declarations.iter().find(|declaration| {
-                        !declaration.conditional && !declaration_covered(declaration, packages)
+                    let project_targets: ProjectTargets<'_> = declared_frameworks
+                        .iter()
+                        .map(|framework| {
+                            (
+                                framework.as_str(),
+                                match_restored_target(framework, packages, &declared_frameworks),
+                            )
+                        })
+                        .collect();
+                    let warning = first_uncovered_declaration(
+                        &details.declarations,
+                        packages,
+                        &project_targets,
+                    ).map(|(missing, target)| {
+                        let target = target
+                            .map_or_else(String::new, |framework| format!(" for {framework}"));
+                        format!("NuGet resolution in {} does not cover {}{target} declared by {}. Refresh the restore metadata.", path.display(), missing.name, project.display())
+                    }).or_else(|| {
+                        (!restore_targets_match(&project_targets, packages)).then(|| {
+                            format!("NuGet resolution in {} does not match the target frameworks declared by {}. Refresh the restore metadata.", path.display(), project.display())
+                        })
                     });
-                    if let Some(missing) = missing {
-                        let warning = format!("NuGet resolution in {} does not cover {} declared by {}. Refresh the restore metadata.", path.display(), missing.name, project.display());
+                    if let Some(warning) = warning {
                         // A cataloged stale graph would still be sent to Grype.
                         if self.by_file.contains_key(path) {
                             return Err(incomplete(&warning));
@@ -243,6 +302,28 @@ impl NugetCoverage {
                         )
                     {
                         details.resolution_path = Some(path.display().to_string());
+                        for (framework, pinned) in packages {
+                            let target_framework = framework.as_deref().map(|restored| {
+                                project_targets
+                                    .iter()
+                                    .find_map(|(declared, matched)| {
+                                        matched
+                                            .filter(|(target, _)| *target == restored)
+                                            .map(|_| *declared)
+                                    })
+                                    .unwrap_or(restored)
+                                    .to_owned()
+                            });
+                            for pin in pinned {
+                                resolved_packages
+                                    .entry(pin.name.to_ascii_lowercase())
+                                    .or_default()
+                                    .insert(ResolvedNugetVersion {
+                                        version: pin.version.clone(),
+                                        target_framework: target_framework.clone(),
+                                    });
+                            }
+                        }
                     } else {
                         resolution.warnings.push(format!(
                             "Could not verify the resolved NuGet package identities in {}.",
@@ -250,6 +331,10 @@ impl NugetCoverage {
                         ));
                     }
                 }
+                resolution.evaluated_projects.push(EvaluatedNugetProject {
+                    project: details.clone(),
+                    resolved_packages,
+                });
                 if resolution.projects.len() == MAX_REPORTED_PROJECTS {
                     report_truncated = true;
                     continue;
@@ -261,6 +346,7 @@ impl NugetCoverage {
             }
         }
         if report_truncated {
+            resolution.report_truncated = true;
             resolution
                 .warnings
                 .push("The NuGet declaration report reached its size limit.".into());
@@ -281,17 +367,22 @@ impl NugetCoverage {
         artifacts: &mut Vec<Value>,
     ) -> bool {
         if packages
-            .iter()
-            .any(|(name, version)| !valid_package(name, version))
+            .values()
+            .flatten()
+            .any(|pin| !valid_package(&pin.name, &pin.version))
         {
             return false;
         }
         let already_cataloged = self.by_file.get(path);
         let mut uncataloged = packages
-            .iter()
+            .values()
+            .flatten()
+            .map(|pin| (&pin.name, &pin.version))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .filter(|(name, version)| {
                 !already_cataloged.is_some_and(|entries| {
-                    entries.contains(&(name.to_ascii_lowercase(), version.clone()))
+                    entries.contains(&(name.to_ascii_lowercase(), (*version).clone()))
                 })
             })
             .peekable();
@@ -310,79 +401,148 @@ fn lock_packages(inputs: &ScanInputs, path: &Path) -> Result<Option<NugetPackage
     let packages = serde_json::from_str::<PackagesLock>(contents.trim_start_matches('\u{feff}'))
         .ok()
         .and_then(|lock| {
-            lock.dependencies
-                .into_values()
-                .flatten()
-                .filter(|(_, package)| !package.kind.eq_ignore_ascii_case("project"))
-                .map(|(name, package)| Some((name, package.resolved?)))
-                .collect()
+            let mut restored = NugetPackages::new();
+            for (target, packages) in lock.dependencies {
+                let pinned = restored
+                    .entry(Some(framework_key(&target).to_owned()))
+                    .or_default();
+                for (name, package) in packages {
+                    if !package.kind.eq_ignore_ascii_case("project") {
+                        pinned.insert(PackagePin {
+                            name,
+                            version: package.resolved?,
+                            requested: package
+                                .requested
+                                .filter(|_| package.kind.eq_ignore_ascii_case("direct")),
+                        });
+                    }
+                }
+            }
+            Some(restored)
         });
     Ok(packages)
 }
 
-fn declaration_covered(declaration: &NugetDeclaration, packages: &NugetPackages) -> bool {
-    packages.iter().any(|(name, version)| {
-        if !name.eq_ignore_ascii_case(&declaration.name) {
-            return false;
+fn restore_targets_match(project_targets: &ProjectTargets<'_>, packages: &NugetPackages) -> bool {
+    if project_targets.is_empty() || packages.contains_key(&None) {
+        return true;
+    }
+    let matched = project_targets
+        .values()
+        .flatten()
+        .map(|(target, _)| target)
+        .collect::<BTreeSet<_>>();
+    matched.len() == project_targets.len() && matched.len() == packages.len()
+}
+
+fn first_uncovered_declaration<'a>(
+    declarations: &'a [NugetDeclaration],
+    packages: &'a NugetPackages,
+    project_targets: &ProjectTargets<'a>,
+) -> Option<(&'a NugetDeclaration, Option<&'a str>)> {
+    declarations.iter().find_map(|declaration| {
+        if declaration.unevaluated_reason.is_some() {
+            return None;
         }
-        let Some(requirement) = declaration.requirement.as_deref() else {
-            return true;
-        };
-        meets_literal_requirement(version, requirement).unwrap_or(true)
+        if let Some(legacy) = packages.get(&None) {
+            return (!declaration.conditional && !declaration_covered(declaration, legacy))
+                .then_some((declaration, None));
+        }
+        if let Some(target) = declaration.target_framework.as_deref() {
+            let matched = if project_targets.is_empty() {
+                // In a dynamically evaluated project, the restore identifies the active targets.
+                Some(match_restored_target(target, packages, &[])?)
+            } else {
+                *project_targets.get(target)?
+            };
+            return (!matched.is_some_and(|(_, pinned)| declaration_covered(declaration, pinned)))
+                .then_some((declaration, Some(target)));
+        }
+        if declaration.conditional {
+            return None;
+        }
+        if !project_targets.is_empty() {
+            return project_targets
+                .iter()
+                .find(|(_, matched)| {
+                    !matched.is_some_and(|(_, pinned)| declaration_covered(declaration, pinned))
+                })
+                .map(|(target, _)| (declaration, Some(*target)));
+        }
+        if packages.is_empty() {
+            return Some((declaration, None));
+        }
+        packages
+            .iter()
+            .find(|(_, pinned)| !declaration_covered(declaration, pinned))
+            .map(|(target, _)| (declaration, target.as_deref()))
     })
 }
 
-fn meets_literal_requirement(version: &str, requirement: &str) -> Option<bool> {
-    let requirement = requirement.trim();
-    if !requirement.starts_with(['[', '(']) {
-        return compare_nuget_versions(version, requirement).map(Ordering::is_ge);
+fn declaration_covered(declaration: &NugetDeclaration, pinned: &PackagePins) -> bool {
+    let requirement = declaration
+        .requirement
+        .as_deref()
+        .and_then(parse_literal_requirement);
+    let mut matching = pinned
+        .iter()
+        .filter(|pin| pin.name.eq_ignore_ascii_case(&declaration.name))
+        .peekable();
+    matching.peek().is_some()
+        && matching.all(|pin| {
+            requirement.as_ref().is_none_or(|requirement| {
+                NugetVersion::parse(&pin.version)
+                    .is_none_or(|version| requirement.contains(&version))
+                    && pin.requested.as_deref().is_none_or(|requested| {
+                        parse_literal_requirement(requested).as_ref() == Some(requirement)
+                    })
+            })
+        })
+}
+
+fn match_restored_target<'a>(
+    framework: &str,
+    packages: &'a NugetPackages,
+    declared: &[String],
+) -> Option<TargetMatch<'a>> {
+    let targets = packages
+        .iter()
+        .filter_map(|(target, pinned)| Some((target.as_deref()?, pinned)));
+    if let Some(exact) = targets
+        .clone()
+        .find(|(target, _)| target.eq_ignore_ascii_case(framework))
+    {
+        return Some(exact);
     }
-    if !requirement.ends_with([']', ')']) {
+
+    // Lockfiles may include the SDK's implicit platform version in a framework name.
+    let (release, platform) = framework.split_once('-')?;
+    if !release
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("net"))
+        || numeric_release(release.get(3..)?).is_none()
+        || platform.is_empty()
+        || !platform.bytes().all(|byte| byte.is_ascii_alphabetic())
+    {
         return None;
     }
-    let limits = requirement.get(1..requirement.len() - 1)?.trim();
-    let Some((lower, upper)) = limits.split_once(',') else {
-        return if requirement.starts_with('[') && requirement.ends_with(']') {
-            compare_nuget_versions(version, limits).map(Ordering::is_eq)
-        } else {
-            None
-        };
-    };
-    let (lower, upper) = (lower.trim(), upper.trim());
-    let lower_bound = if lower.is_empty() {
-        true
-    } else {
-        let order = compare_nuget_versions(version, lower)?;
-        order.is_gt() || (order.is_eq() && requirement.starts_with('['))
-    };
-    let upper_bound = if upper.is_empty() {
-        true
-    } else {
-        let order = compare_nuget_versions(version, upper)?;
-        order.is_lt() || (order.is_eq() && requirement.ends_with(']'))
-    };
-    Some(lower_bound && upper_bound)
+    let mut candidates = targets.filter(|(target, _)| {
+        target
+            .get(..framework.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(framework))
+            && target
+                .get(framework.len()..)
+                .is_some_and(|version| numeric_release(version).is_some())
+            && !declared
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(target))
+    });
+    let matched = candidates.next()?;
+    candidates.next().is_none().then_some(matched)
 }
 
-fn compare_nuget_versions(left: &str, right: &str) -> Option<Ordering> {
-    let (left, left_label) = version_release(left);
-    let (right, right_label) = version_release(right);
-    let release = numeric_release(left)?.cmp(&numeric_release(right)?);
-    if !release.is_eq() {
-        return Some(release);
-    }
-    let left_label = semver::Prerelease::new(&left_label.to_ascii_lowercase()).ok()?;
-    let right_label = semver::Prerelease::new(&right_label.to_ascii_lowercase()).ok()?;
-    Some(left_label.cmp(&right_label))
-}
-
-fn version_release(version: &str) -> (&str, &str) {
-    let without_metadata = version
-        .split_once('+')
-        .map_or(version, |(release, _)| release);
-    without_metadata
-        .split_once('-')
-        .unwrap_or((without_metadata, ""))
+fn framework_key(target: &str) -> &str {
+    target.split('/').next().unwrap_or(target)
 }
 
 fn numeric_release(version: &str) -> Option<[u32; 4]> {
@@ -498,15 +658,30 @@ impl ProjectAssets {
         if resolved != expected {
             return Err("target packages disagree with the restore inventory");
         }
-        resolved
-            .into_iter()
-            .map(|identity| {
+        let mut restored = NugetPackages::new();
+        for (target, packages) in &self.targets {
+            let framework = framework_key(target);
+            let alias = restore
+                .frameworks
+                .get(framework)
+                .and_then(|info| info.target_alias.as_deref())
+                .unwrap_or(framework);
+            let pinned = restored.entry(Some(alias.to_owned())).or_default();
+            for (identity, _) in packages
+                .iter()
+                .filter(|(_, package)| package.kind == "package")
+            {
                 let (name, version) = identity
                     .split_once('/')
                     .ok_or("invalid resolved package identity")?;
-                Ok((name.to_owned(), version.to_owned()))
-            })
-            .collect()
+                pinned.insert(PackagePin {
+                    name: name.to_owned(),
+                    version: version.to_owned(),
+                    requested: None,
+                });
+            }
+        }
+        Ok(restored)
     }
 }
 
@@ -698,27 +873,186 @@ mod tests {
     #[test]
     fn rejects_a_cataloged_nuget_lock_that_conflicts_with_its_project() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("App.csproj"), r#"<Project><ItemGroup><PackageReference Include="Example" Version="[2.0.0]" /></ItemGroup></Project>"#).unwrap();
         std::fs::write(
-            root.path().join("packages.lock.json"),
-            r#"{"dependencies":{"net8.0":{"Example":{"type":"Direct","resolved":"1.0.0"}}}}"#,
+            root.path().join("App.csproj"),
+            r#"<Project>
+                <PropertyGroup><TargetFrameworks>net8.0;net9.0</TargetFrameworks></PropertyGroup>
+                <ItemGroup><PackageReference Include="Example" Version="[2.0.0]" /></ItemGroup>
+            </Project>"#,
+        )
+        .unwrap();
+        let resolve = |net9: Value| {
+            let mut targets =
+                json!({"net8.0": {"Example": {"type": "Direct", "resolved": "2.0.0"}}});
+            if !net9.is_null() {
+                targets["net9.0"] = net9;
+            }
+            std::fs::write(
+                root.path().join("packages.lock.json"),
+                json!({"version": 1, "dependencies": targets}).to_string(),
+            )
+            .unwrap();
+            let inputs = ScanInputs::capture(
+                root.path(),
+                &input_list(&["App.csproj", "packages.lock.json"]),
+            )
+            .unwrap();
+            let mut coverage = NugetCoverage::default();
+            for target in targets.as_object().unwrap().values() {
+                if let Some(version) = target["Example"]["resolved"].as_str() {
+                    coverage.record("Example", version, &json!({"properties":[{"name":"syft:location:0:path","value":"/packages.lock.json"}]}));
+                }
+            }
+            coverage.resolve(&inputs, true)
+        };
+        for stale_target in [
+            json!({"Example": {"type": "Direct", "resolved": "1.0.0"}}),
+            json!({}),
+            Value::Null,
+        ] {
+            let Err(error) = resolve(stale_target) else {
+                panic!("accepted a lockfile that contradicts its project");
+            };
+            assert!(error
+                .to_string()
+                .contains("does not cover Example for net9.0"));
+        }
+        let current = resolve(json!({"Example": {"type": "Direct", "resolved": "2.0.0"}})).unwrap();
+        assert_eq!(
+            current.projects[0].resolution_path.as_deref(),
+            Some("packages.lock.json")
+        );
+        assert!(current.warnings.is_empty());
+    }
+
+    #[test]
+    fn requires_current_restore_frameworks_without_direct_dependencies_on_every_target() {
+        let root = tempfile::tempdir().unwrap();
+        let project = "App.csproj";
+        let lock = "packages.App.lock.json";
+        std::fs::write(
+            root.path().join(project),
+            r#"<Project>
+                <PropertyGroup><TargetFrameworks>net8.0;net9.0</TargetFrameworks></PropertyGroup>
+                <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+                  <PackageReference Include="Example" Version="[1.0.0]" />
+                </ItemGroup>
+            </Project>"#,
+        )
+        .unwrap();
+        let scan = |extra: Value| {
+            let mut targets =
+                json!({"net8.0": {"Example": {"type": "Direct", "resolved": "1.0.0"}}});
+            targets
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            std::fs::write(
+                root.path().join(lock),
+                json!({"version": 1, "dependencies": targets}).to_string(),
+            )
+            .unwrap();
+            let inputs = ScanInputs::capture(root.path(), &input_list(&[project, lock])).unwrap();
+            NugetCoverage::default().resolve(&inputs, true).unwrap()
+        };
+        for stale in [
+            json!({}),
+            json!({"net9.0": {}, "net7.0": {"Retired": {"type": "Direct", "resolved": "2.0.0"}}}),
+        ] {
+            let resolution = scan(stale);
+            assert!(resolution.projects[0].resolution_path.is_none());
+            assert!(resolution.artifacts.is_empty());
+            assert!(resolution.warnings[0].contains("target frameworks"));
+        }
+
+        let current = scan(json!({"net9.0": {}}));
+        assert_eq!(current.projects[0].resolution_path.as_deref(), Some(lock));
+        assert_eq!(current.artifacts.len(), 1);
+        assert!(current.warnings.is_empty());
+    }
+
+    #[test]
+    fn rejects_stale_requested_ranges_even_when_the_pin_still_satisfies_the_project() {
+        let root = tempfile::tempdir().unwrap();
+        let project = "App.csproj";
+        let lock = "packages.App.lock.json";
+        std::fs::write(
+            root.path().join(project),
+            r#"<Project>
+                <PropertyGroup><TargetFramework>net9.0</TargetFramework></PropertyGroup>
+                <ItemGroup><PackageReference Include="Example" Version="1.0" /></ItemGroup>
+            </Project>"#,
+        )
+        .unwrap();
+        let scan = |requested: Option<&str>| {
+            let mut row = json!({"type": "Direct", "resolved": "2.0.0"});
+            if let Some(requested) = requested {
+                row["requested"] = json!(requested);
+            }
+            std::fs::write(
+                root.path().join(lock),
+                json!({"version": 1, "dependencies": {"net9.0": {"Example": row}}}).to_string(),
+            )
+            .unwrap();
+            let inputs = ScanInputs::capture(root.path(), &input_list(&[project, lock])).unwrap();
+            NugetCoverage::default().resolve(&inputs, true).unwrap()
+        };
+        let stale = scan(Some("[2.0.0, )"));
+        assert!(stale.projects[0].resolution_path.is_none());
+        assert!(stale.artifacts.is_empty());
+        assert!(stale.warnings[0].contains("does not cover Example for net9.0"));
+
+        for requested in [Some("[1.0.0, )"), None] {
+            let current = scan(requested);
+            assert_eq!(current.projects[0].resolution_path.as_deref(), Some(lock));
+            assert_eq!(current.artifacts[0]["purl"], "pkg:nuget/Example@2.0.0");
+            assert!(current.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn maps_implicit_platform_versions_without_borrowing_another_target() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("App.csproj"),
+            r#"<Project>
+                <PropertyGroup><TargetFrameworks>net9.0-windows;net9.0-windows10.0.19041.0</TargetFrameworks></PropertyGroup>
+                <ItemGroup>
+                  <PackageReference Include="Example" Version="[1.0.0]" Condition="'$(TargetFramework)' == 'net9.0-windows'" />
+                  <PackageReference Include="Example" Version="[2.0.0]" Condition="'$(TargetFramework)' == 'net9.0-windows10.0.19041.0'" />
+                </ItemGroup>
+            </Project>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("packages.App.lock.json"),
+            r#"{"version":1,"dependencies":{
+                "net9.0-windows7.0":{"Example":{"type":"Direct","resolved":"1.0.0"}},
+                "net9.0-windows7.0/win-x64":{"Example":{"type":"Direct","resolved":"1.0.0","requested":"[1.0.0]"}},
+                "net9.0-windows10.0.19041.0":{"Example":{"type":"Direct","resolved":"2.0.0"}}
+            }}"#,
         )
         .unwrap();
         let inputs = ScanInputs::capture(
             root.path(),
-            &input_list(&["App.csproj", "packages.lock.json"]),
+            &input_list(&["App.csproj", "packages.App.lock.json"]),
         )
         .unwrap();
-        let mut coverage = NugetCoverage::default();
-        coverage.record(
-            "Example",
-            "1.0.0",
-            &json!({"properties":[{"name":"syft:location:0:path","value":"/packages.lock.json"}]}),
+        let resolution = NugetCoverage::default().resolve(&inputs, true).unwrap();
+        assert!(resolution.warnings.is_empty());
+        assert!(resolution.projects[0].resolution_path.is_some());
+        assert_eq!(resolution.artifacts.len(), 2);
+        let versions = &resolution.evaluated_projects[0].resolved_packages["example"];
+        assert_eq!(
+            versions
+                .iter()
+                .map(|entry| (entry.target_framework.as_deref(), entry.version.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Some("net9.0-windows"), "1.0.0"),
+                (Some("net9.0-windows10.0.19041.0"), "2.0.0")
+            ]
         );
-        let Err(error) = coverage.resolve(&inputs, true) else {
-            panic!("accepted a lockfile that contradicts its project");
-        };
-        assert!(error.to_string().contains("does not cover Example"));
     }
 
     #[test]
@@ -766,15 +1100,86 @@ mod tests {
                     requirement: Some("2.3.4".into()),
                     requirement_path: Some("Directory.Packages.props".into()),
                     conditional: false,
+                    target_framework: None,
+                    resolved_version: None,
+                    evaluation_status: None,
+                    unevaluated_reason: None,
                 },
                 NugetDeclaration {
                     name: "Optional.Lib".into(),
                     requirement: Some("[3.1.0]".into()),
                     requirement_path: Some("tool/App.csproj".into()),
                     conditional: true,
+                    target_framework: Some("net9.0".into()),
+                    resolved_version: None,
+                    evaluation_status: None,
+                    unevaluated_reason: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn scopes_conditional_metadata_using_inherited_target_frameworks() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("Directory.Build.props"),
+            r#"<Project><PropertyGroup><TargetFrameworks>net8.0;net9.0</TargetFrameworks></PropertyGroup></Project>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("App.csproj"),
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Example.Library" Version="[1.0.0]" />
+    <PackageReference Update="Example.Library">
+      <Version Condition="'$(TargetFramework)' == 'net9.0'">[2.0.0]</Version>
+    </PackageReference>
+    <PackageReference Include="Metadata.Library">
+      <Version Condition="'$(Configuration)' == 'Release'">[3.0.0]</Version>
+      <Version>[1.0.0]</Version>
+      <Version Condition="'$(TargetFramework)' == 'net9.0'">[2.0.0]</Version>
+    </PackageReference>
+    <PackageReference Include="Unknown.Metadata">
+      <Version>[1.0.0]</Version>
+      <Version Condition="'$(Configuration)' == 'Release'">[3.0.0]</Version>
+    </PackageReference>
+    <PackageReference Include="Conditional.Library" Version="[1.0.0]" Condition="'$(Configuration)' == 'Release'" />
+    <PackageReference Update="Conditional.Library" Version="[2.0.0]" Condition="'$(TargetFramework)' == 'net9.0'" />
+  </ItemGroup>
+</Project>"#,
+        )
+        .unwrap();
+        let inputs = ScanInputs::capture(
+            root.path(),
+            &input_list(&["App.csproj", "Directory.Build.props"]),
+        )
+        .unwrap();
+        let resolution = NugetCoverage::default().resolve(&inputs, true).unwrap();
+        let declarations = &resolution.projects[0].declarations;
+        let actual: Vec<_> = declarations
+            .iter()
+            .map(|item| {
+                (
+                    item.name.as_str(),
+                    item.target_framework.as_deref(),
+                    item.requirement.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("Conditional.Library", None, Some("[1.0.0]")),
+                ("Conditional.Library", None, Some("[2.0.0]")),
+                ("Example.Library", Some("net8.0"), Some("[1.0.0]")),
+                ("Example.Library", Some("net9.0"), Some("[2.0.0]")),
+                ("Metadata.Library", Some("net8.0"), Some("[1.0.0]")),
+                ("Metadata.Library", Some("net9.0"), Some("[2.0.0]")),
+                ("Unknown.Metadata", None, None),
+            ]
+        );
+        assert!(declarations.iter().all(|item| item.conditional));
     }
 
     #[test]

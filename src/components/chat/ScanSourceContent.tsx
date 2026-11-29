@@ -28,18 +28,20 @@ export function FindingSourceContent({ content }: { content: string }) {
   const finding = useMemo(() => {
     try { return record(JSON.parse(content)); } catch { return null; }
   }, [content]);
+  const declared = record(finding?.matchEvidence)?.kind === "declared_range";
   const fields = [
     ["Package", text(finding?.packageName)],
-    ["Detected version", text(finding?.packageVersion)],
-    ["Scanner state", text(finding?.state)],
+    declared ? ["Declared requirement", text(finding?.declaredRequirement)] : ["Detected version", text(finding?.packageVersion)],
+    declared ? ["Match evidence", "Declared NuGet advisory"] : ["Scanner state", text(finding?.state)],
     ["Severity", text(finding?.severity)],
-    ["Scanner-reported target", text(finding?.fixVersion)],
+    declared ? ["Advisory fix versions", text(finding?.advisoryFixVersions)] : ["Scanner-reported target", text(finding?.fixVersion)],
     ["Scan completed", text(finding?.scanCompletedAt) ? timestamp(finding?.scanCompletedAt) : null],
   ] as const;
   return <div className="grid gap-3">
     {finding ? <dl className="grid gap-3 rounded-md border border-hairline bg-surface-1 p-3 sm:grid-cols-2" aria-label="Finding details">
       {fields.map(([label, value]) => <div className="min-w-0" key={label}><dt className="text-xs text-ink-subtle">{label}</dt><dd className="break-words text-sm text-ink">{value ?? "Not reported"}</dd></div>)}
     </dl> : <p className="text-sm text-ink-subtle">Structured finding details are unavailable.</p>}
+    {declared && finding?.projectReferencesTruncated === true ? <p className="text-xs text-ink-subtle">This evidence contains a sample of the project references.</p> : null}
     <details className="min-w-0 rounded-md border border-hairline bg-surface-1">
       <summary className="cursor-pointer p-3 text-sm font-medium text-ink">Technical evidence</summary>
       <pre tabIndex={0} className="max-h-[40vh] overflow-auto whitespace-pre p-3 pt-0 text-xs text-ink">{finding ? JSON.stringify(finding, null, 2) : content}</pre>

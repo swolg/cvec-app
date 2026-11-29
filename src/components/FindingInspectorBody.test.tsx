@@ -103,4 +103,60 @@ describe("FindingInspectorBody", () => {
     expect(onOpenManifest).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: /review/i })).not.toBeInTheDocument();
   });
+
+  it("renders declared-range match evidence and grouped project references", () => {
+    const declaredFinding: RepoFinding = {
+      ...finding,
+      fingerprint: "declared:nuget:example.library|ghsa-example-0001",
+      advisoryId: "GHSA-example-0001",
+      packageName: "Example.Library",
+      packageVersion: "[1.0.0,2.0.0)",
+      packageType: "dotnet",
+      severity: "HIGH",
+      fixVersion: "1.2.0",
+      title: "Declared NuGet advisory",
+      matchEvidence: { kind: "declared_range", relativePath: "tools/Worker/Worker.csproj" },
+      affectedRanges: ["[1.0.0,1.2.0)"],
+      projectReferencesTruncated: true,
+      projectReferences: [
+        {
+          projectPath: "src/Api/Api.csproj",
+          status: "confirmed",
+          overlap: null,
+          requirement: "[1.0.0,2.0.0)",
+          requirementPath: "Directory.Packages.props",
+          conditional: false,
+          resolvedVersion: "1.1.0",
+          resolutionPath: "src/Api/packages.lock.json",
+          findingFingerprint: "fp-api-1",
+        },
+        {
+          projectPath: "tools/Worker/Worker.csproj",
+          status: "possible",
+          overlap: "some_permitted",
+          requirement: "[1.0.0,2.0.0)",
+          requirementPath: "Directory.Packages.props",
+          conditional: true,
+          resolvedVersion: null,
+          resolutionPath: null,
+          findingFingerprint: null,
+        },
+      ],
+    };
+    render(<FindingInspectorBody finding={declaredFinding} fixPlanEnabled={false} />);
+    expect(screen.getByText("Declared version range (no lockfile)")).toBeInTheDocument();
+    expect(screen.getByText("Declared (unverified)")).toBeInTheDocument();
+    expect(screen.queryByText("Review state")).not.toBeInTheDocument();
+    expect(screen.getByText("[1.0.0,1.2.0)")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Project & manifest references (2)" })).toBeInTheDocument();
+    expect(screen.getByText(/Additional project references were omitted/)).toBeInTheDocument();
+    expect(screen.getByText("src/Api/Api.csproj")).toBeInTheDocument();
+    expect(screen.getByText("tools/Worker/Worker.csproj")).toBeInTheDocument();
+    expect(screen.getByText("Confirmed affected")).toBeInTheDocument();
+    expect(screen.getByText("Possible match")).toBeInTheDocument();
+    expect(screen.getByText("Conditional")).toBeInTheDocument();
+    expect(screen.getByText("Some permitted versions affected")).toBeInTheDocument();
+    expect(screen.getAllByText("Directory.Packages.props")).toHaveLength(2);
+    expect(screen.getByText("src/Api/packages.lock.json")).toBeInTheDocument();
+  });
 });

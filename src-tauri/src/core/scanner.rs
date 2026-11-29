@@ -27,8 +27,10 @@ mod artifact;
 mod grype_report;
 mod inputs;
 mod npm_coverage;
+mod nuget_advisories;
 mod nuget_coverage;
 mod nuget_manifest;
+mod nuget_version;
 
 pub(crate) use artifact::scan_artifact;
 
@@ -263,6 +265,8 @@ where
         mut packages,
         mut evidence,
         additional_artifacts,
+        nuget_evaluated,
+        nuget_truncated,
     } = inventory_repository(path, &syft, grype_db_cache_dir).await?;
     if !additional_artifacts.is_empty() {
         companion =
@@ -294,6 +298,7 @@ where
     }
 
     let path = path.to_path_buf();
+    let grype_cache = grype_db_cache_dir.map(Path::to_path_buf);
     crate::runtime::run(move || -> Result<ScanOutput, Error> {
         let source = companion
             .as_deref()
@@ -316,6 +321,16 @@ where
             evidence.record_coverage_gaps([NATIVE_PACKAGE_EVIDENCE_WARNING.into()]);
             findings
         };
+        if !nuget_evaluated.is_empty() {
+            let catalog = nuget_advisories::GrypeLocalAdvisoryCatalog::new(grype_cache.as_deref());
+            evidence.nuget_advisories = nuget_advisories::assess_nuget_projects(
+                &nuget_evaluated,
+                &mut evidence.nuget_projects,
+                &findings,
+                &catalog,
+                nuget_truncated,
+            );
+        }
         let mut remediation_evidence = companion
             .as_deref()
             .and_then(|bytes| parse_syft_remediation_evidence(bytes, &path).ok())
@@ -431,6 +446,8 @@ struct ScanInventory {
     packages: Vec<RepoPackage>,
     evidence: ScanEvidence,
     additional_artifacts: Vec<Value>,
+    nuget_evaluated: Vec<nuget_coverage::EvaluatedNugetProject>,
+    nuget_truncated: bool,
 }
 
 impl ScanInventory {
@@ -456,6 +473,8 @@ impl ScanInventory {
             packages,
             evidence,
             additional_artifacts: nuget.artifacts,
+            nuget_evaluated: nuget.evaluated_projects,
+            nuget_truncated: nuget.report_truncated,
         })
     }
 }
@@ -489,6 +508,7 @@ pub(crate) struct ScanEvidence {
     pub(crate) default_scope: bool,
     pub(crate) coverage_warnings: Vec<String>,
     pub(crate) nuget_projects: Vec<super::models::NugetProject>,
+    pub(crate) nuget_advisories: Option<super::models::NugetAdvisoryReport>,
     tool: PathBuf,
     exclusions: Vec<String>,
     inputs: std::sync::Arc<inputs::ScanInputs>,
@@ -513,6 +533,33 @@ impl ScanScope {
 }
 
 impl ScanEvidence {
+    #[cfg(test)]
+    pub(crate) fn for_nuget_test(
+        root: &Path,
+        coverage_warnings: Vec<String>,
+        nuget_projects: Vec<super::models::NugetProject>,
+        nuget_advisories: Option<super::models::NugetAdvisoryReport>,
+    ) -> Self {
+        let mut evidence = Self {
+            scope: ScanScope {
+                configuration: "test-config".into(),
+                exclusions: BTreeSet::new(),
+                coverage_gaps: BTreeSet::new(),
+            },
+            default_scope: true,
+            coverage_warnings: Vec::new(),
+            nuget_projects,
+            nuget_advisories,
+            tool: PathBuf::from("syft"),
+            exclusions: Vec::new(),
+            inputs: std::sync::Arc::new(
+                inputs::ScanInputs::capture(root, br#"{"files":[]}"#).unwrap(),
+            ),
+        };
+        evidence.record_coverage_gaps(coverage_warnings);
+        evidence
+    }
+
     pub(crate) fn record_coverage_gaps(&mut self, gaps: impl IntoIterator<Item = String>) {
         for gap in gaps {
             if self
@@ -630,6 +677,7 @@ async fn inventory_repository(
         scope,
         coverage_warnings: Vec::new(),
         nuget_projects: Vec::new(),
+        nuget_advisories: None,
         tool: tool.to_path_buf(),
         exclusions,
         inputs: std::sync::Arc::new(inputs),
@@ -2000,6 +2048,16 @@ mod tests {
         .unwrap();
         let contradictory = vec![component("lodash", "4.17.21", "/package-lock.json")];
         assert!(review_inventory(contradictory).is_err());
+
+        for specifier in ["latest", "github:example/library#v4.17.21"] {
+            fs::write(
+                app.join("package.json"),
+                serde_json::json!({"dependencies":{"lodash":specifier}}).to_string(),
+            )
+            .unwrap();
+            assert!(review_inventory(Vec::<Value>::new()).is_err());
+            review_inventory(vec![component("lodash", "4.17.21", "/package-lock.json")]).unwrap();
+        }
 
         // Removing an actual dependency declaration still permits an empty scan.
         fs::write(app.join("package.json"), r#"{"name":"frontend"}"#).unwrap();
