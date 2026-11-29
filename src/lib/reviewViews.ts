@@ -5,10 +5,10 @@ import { SEVERITIES, type ReviewFilters, type ReviewQuery, type ReviewSort } fro
 export const REVIEW_VIEWS_STORAGE_KEY = "cvec.review.views.v2";
 export const REVIEW_VIEWS_LEGACY_KEY = "cvec.review.views.v1";
 export const REVIEW_VIEWS_ROLLBACK_KEY = "cvec.review.views.v2.rollback";
-export type BuiltInReviewViewId = "needs-review" | "all-open" | "critical" | "fix-available" | "snoozed" | "recently-resolved";
+export type BuiltInReviewViewId = "needs-review" | "all-open" | "possible-declared" | "critical" | "fix-available" | "snoozed" | "recently-resolved";
 export type ReviewFieldId = "severity" | "finding" | "repository" | "package" | "fix" | "reviewState" | "scannerState" | "scannedAt";
 export type ReviewDensity = "compact" | "comfortable";
-export type ReviewGrouping = "none" | "reviewState" | "severity" | "repository" | "fixAvailability";
+export type ReviewGrouping = "none" | "reviewState" | "severity" | "repository" | "package" | "fixAvailability";
 export type ReviewPresentationMode = "table" | "board";
 
 export const REVIEW_FIELD_REGISTRY: Readonly<Record<ReviewFieldId, { label: string; required?: boolean; min: number; max: number; defaultWidth: number }>> = {
@@ -26,13 +26,14 @@ export const REVIEW_GROUPING_REGISTRY: Readonly<Record<ReviewGrouping, { label: 
   reviewState: { label: "Review state", mutable: true },
   severity: { label: "Severity", mutable: false },
   repository: { label: "Repository", mutable: false },
+  package: { label: "Package", mutable: false },
   fixAvailability: { label: "Fix availability", mutable: false },
 };
 
 const reviewSortSchema = z.enum(["priority", "severity", "recent", "repository", "package"] satisfies ReviewSort[]);
 const fieldSchema = z.enum(Object.keys(REVIEW_FIELD_REGISTRY) as [ReviewFieldId, ...ReviewFieldId[]]);
 const densitySchema = z.enum(["compact", "comfortable"]);
-const groupingSchema = z.enum(["none", "reviewState", "severity", "repository", "fixAvailability"]);
+const groupingSchema = z.enum(["none", "reviewState", "severity", "repository", "package", "fixAvailability"]);
 const widthsSchema = z._default(z.partialRecord(fieldSchema, z.int().check(z.minimum(80), z.maximum(720))), {});
 const tablePresentationSchema = z.object({
   mode: z.literal("table"),
@@ -44,7 +45,7 @@ const tablePresentationSchema = z.object({
 });
 const boardPresentationSchema = z.object({
   mode: z.literal("board"),
-  grouping: z.enum(["reviewState", "severity", "repository", "fixAvailability"]),
+  grouping: z.enum(["reviewState", "severity", "repository", "package", "fixAvailability"]),
   cardFields: z.array(fieldSchema).check(z.minLength(1), z.maxLength(6), z.refine(unique, "duplicate card fields"), z.refine((fields) => fields.includes("finding"), "finding field is required")),
   density: densitySchema,
   laneOrder: z.array(z.string().check(z.minLength(1), z.maxLength(120))).check(z.maxLength(100), z.refine(unique, "duplicate lanes")),
@@ -65,6 +66,7 @@ const filtersSchema = z.object({
   scanChangeRunIds: z.optional(z.array(z.int().check(z.positive())).check(z.maxLength(20_000))),
   scanResolvedRunIds: z.optional(z.array(z.int().check(z.positive())).check(z.maxLength(20_000))),
   resolvedInScanRunId: z.optional(z.int().check(z.positive())),
+  declaredOnly: z.optional(z.nullable(z.boolean())),
 });
 const querySchema = z.object({ sorts: z.optional(z.array(z.object({field:reviewSortSchema,direction:z.enum(["asc","desc"])})).check(z.maxLength(3))), filters: filtersSchema, search: z.nullable(z.string().check(z.maxLength(200))), sort: reviewSortSchema, cursor: z.null(), pageSize: z.nullable(z.int().check(z.minimum(1), z.maximum(200))) });
 export const reviewViewDefinitionV2Schema = z.object({ id: z.string().check(z.regex(/^[a-z0-9][a-z0-9-]{2,79}$/i)), name: z.string().check(z.trim(), z.minLength(1), z.maxLength(80)), query: querySchema, presentation: reviewPresentationSchema, builtIn: z.optional(z.boolean()) });
@@ -87,12 +89,22 @@ export function updateReviewSort(query: ReviewQuery, sorts: NonNullable<ReviewQu
   ) ? query : { ...query, sort: sorts[0].field, sorts, cursor: null };
 }
 
+export const DEFAULT_DECLARED_TABLE_PRESENTATION: ReviewPresentation = {
+  mode: "table",
+  fields: ["severity", "finding", "package", "fix", "repository"],
+  widths: {},
+  density: "comfortable",
+  grouping: "package",
+  sorts: [{ field: "priority", direction: "desc" }],
+};
+
 const builtIn = (id: BuiltInReviewViewId, name: string, query: ReviewQuery, presentation: ReviewPresentation = DEFAULT_TABLE_PRESENTATION): ReviewViewDefinition => ({ id, name, query, presentation: structuredClone(presentation), builtIn: true });
 export const CRITICAL_TO_REVIEW_VIEW = "attention:critical";
 export const OTHER_TO_REVIEW_VIEW = "attention:other";
 export const BUILT_IN_REVIEW_VIEWS: readonly ReviewViewDefinition[] = [
   builtIn("needs-review", "Needs review", reviewQuery({ scannerStates: ["new", "open"], reviewStates: ["unreviewed"] })),
   builtIn("all-open", "All open", reviewQuery({ scannerStates: ["new", "open"] }), DEFAULT_BOARD_PRESENTATION),
+  builtIn("possible-declared", "Possible (Declared)", reviewQuery({ declaredOnly: true }), DEFAULT_DECLARED_TABLE_PRESENTATION),
   builtIn("critical", "Critical", reviewQuery({ scannerStates: ["new", "open"], severities: ["CRITICAL"] })),
   builtIn("fix-available", "Fix available", reviewQuery({ scannerStates: ["new", "open"], fixAvailable: true })),
   builtIn("snoozed", "Snoozed", reviewQuery({ reviewStates: ["snoozed"], scannerStates: ["new", "open"] })),

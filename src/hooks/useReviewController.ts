@@ -10,6 +10,7 @@ export function useReviewController(initial: { viewId: string; query: ReviewQuer
   const [presentation, setPresentation] = useState<ReviewPresentation>(() => structuredClone(initial.presentation));
   const [items, setItems] = useState<ReviewFinding[]>([]);
   const [total, setTotal] = useState(0);
+  const [omittedPossibleAdvisories, setOmittedPossibleAdvisories] = useState(0);
   const [groupCounts, setGroupCounts] = useState<ReviewGroupCounts | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -30,6 +31,7 @@ export function useReviewController(initial: { viewId: string; query: ReviewQuer
       return next;
     });
     setTotal(page.total);
+    setOmittedPossibleAdvisories(page.omittedPossibleAdvisories ?? 0);
     setGroupCounts(page.groupCounts);
     setNextCursor(page.nextCursor);
   }
@@ -47,5 +49,5 @@ export function useReviewController(initial: { viewId: string; query: ReviewQuer
   }
   function captureBoardScroll(offset: number) { scrollAnchors.current.board = { key: selectedKey, offset }; }
 
-  return { viewId, setViewId, query, setQuery, presentation, setPresentation, items, total, groupCounts, nextCursor, loading, setLoading, selectedKey, setSelectedKey, focusKey, setFocusKey, inspectorKey, setInspectorKey, inspectorPinned, setInspectorPinned, scrollTop, scrollAnchors, orderedKeys, applyPage, applyLocalReviewFinding, captureTableScroll, captureBoardScroll };
+  return { viewId, setViewId, query, setQuery, presentation, setPresentation, items, total, omittedPossibleAdvisories, groupCounts, nextCursor, loading, setLoading, selectedKey, setSelectedKey, focusKey, setFocusKey, inspectorKey, setInspectorKey, inspectorPinned, setInspectorPinned, scrollTop, scrollAnchors, orderedKeys, applyPage, applyLocalReviewFinding, captureTableScroll, captureBoardScroll };
 }

@@ -4,7 +4,9 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::core::models::{RepoDetail, RepoFindingState, ScanRunStatus};
+use crate::core::models::{
+    RepoDetail, RepoFindingState, ReviewFilters, ReviewQuery, ScanRunStatus,
+};
 
 const LODASH_MANIFEST: &str =
     r#"{"name":"fixture","version":"1.0.0","dependencies":{"lodash":"VERSION"}}"#;
@@ -462,7 +464,7 @@ snapshots:
     assert_preserved(&dotnet, &baseline, error, "scan scope changed");
 
     let manifests = TestRepo::new(root, "dotnet-manifest");
-    manifests.write("tool/Example.csproj", r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include="Newtonsoft.Json" /></ItemGroup></Project>"#);
+    manifests.write("tool/Example.csproj", r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net8.0;net9.0</TargetFrameworks></PropertyGroup><ItemGroup><PackageReference Include="Newtonsoft.Json" /></ItemGroup></Project>"#);
     manifests.write("Directory.Packages.props", r#"<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup><ItemGroup><PackageVersion Include="Newtonsoft.Json" Version="12.0.3" /></ItemGroup></Project>"#);
     manifests
         .scan(&cache, &versions, async |_| {})
@@ -471,11 +473,46 @@ snapshots:
     let db = Database::new(manifests.database.clone()).unwrap();
     let raw = db.repo_overview(manifests.repo.id).unwrap();
     assert!(raw.findings.is_empty());
+    let raw_run = raw.overview.latest_completed_scan.as_ref().unwrap().id;
+    let raw_projects = db.repo_nuget_projects(manifests.repo.id, raw_run).unwrap();
     assert_eq!(
-        raw.nuget_projects[0].declarations[0].requirement.as_deref(),
+        raw_projects[0].declarations[0].requirement.as_deref(),
         Some("12.0.3")
     );
-    assert!(raw.nuget_projects[0].resolution_path.is_none());
+    assert!(raw_projects[0].resolution_path.is_none());
+    let raw_advisories = raw.nuget_advisories.as_ref().unwrap();
+    assert!(raw_advisories.advisory_check_available);
+    assert_eq!(raw_advisories.checked_declarations, 1);
+    assert_eq!(raw_advisories.declaration_only_projects, 1);
+    assert!(raw_advisories.possible_advisory_count >= 1);
+    let declared = db
+        .list_review_findings(&ReviewQuery {
+            filters: ReviewFilters {
+                declared_only: Some(true),
+                repo_ids: vec![manifests.repo.id],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(declared.items.iter().any(|item| {
+        item.finding
+            .package_name
+            .eq_ignore_ascii_case("Newtonsoft.Json")
+            && db
+                .review_finding_detail(manifests.repo.id, &item.finding.fingerprint, raw_run)
+                .unwrap()
+                .finding
+                .project_references
+                .iter()
+                .any(|project| {
+                    project.project_path == "tool/Example.csproj"
+                        && project.status == crate::core::models::NugetReferenceStatus::Possible
+                        && project.overlap
+                            == Some(crate::core::models::NugetVersionOverlap::SomePermitted)
+                        && project.requirement_path.as_deref() == Some("Directory.Packages.props")
+                })
+    }));
     assert!(raw
         .overview
         .latest_completed_scan
@@ -483,20 +520,84 @@ snapshots:
         .coverage_warnings[0]
         .contains("project.assets.json"));
 
-    manifests.write("tool/packages.Example.lock.json", r#"{"version":1,"dependencies":{"net8.0":{"Newtonsoft.Json":{"type":"Direct","resolved":"12.0.3"}}}}"#);
+    let lockfile = |net9_version, net9_requested| {
+        serde_json::json!({"version": 1, "dependencies": {
+            "net8.0": {"Newtonsoft.Json": {"type": "Direct", "resolved": "12.0.3", "requested": "[12.0.3, )"}},
+            "net9.0": {"Newtonsoft.Json": {"type": "Direct", "resolved": net9_version, "requested": net9_requested}}
+        }})
+        .to_string()
+    };
+    for (resolved, requested) in [("12.0.2", "[12.0.2, )"), ("12.0.3", "[12.0.0, )")] {
+        manifests.write(
+            "tool/packages.Example.lock.json",
+            &lockfile(resolved, requested),
+        );
+        manifests
+            .scan(&cache, &versions, async |_| {})
+            .await
+            .unwrap();
+        let stale = db.repo_overview(manifests.repo.id).unwrap();
+        assert!(stale.findings.is_empty());
+        let stale_run = stale.overview.latest_completed_scan.as_ref().unwrap();
+        assert!(stale_run
+            .coverage_warnings
+            .iter()
+            .any(|warning| warning.contains("Newtonsoft.Json for net9.0")));
+        assert!(db
+            .repo_nuget_projects(manifests.repo.id, stale_run.id)
+            .unwrap()[0]
+            .resolution_path
+            .is_none());
+        assert!(
+            stale
+                .nuget_advisories
+                .as_ref()
+                .unwrap()
+                .possible_advisory_count
+                >= 1
+        );
+    }
+
+    manifests.write(
+        "tool/packages.Example.lock.json",
+        &lockfile("12.0.3", "[12.0.3, )"),
+    );
     manifests
         .scan(&cache, &versions, async |_| {})
         .await
         .unwrap();
     let verified = db.repo_overview(manifests.repo.id).unwrap();
+    let verified_run = verified.overview.latest_completed_scan.as_ref().unwrap().id;
+    let verified_projects = db
+        .repo_nuget_projects(manifests.repo.id, verified_run)
+        .unwrap();
     assert_eq!(
-        verified.nuget_projects[0].resolution_path.as_deref(),
+        verified_projects[0].resolution_path.as_deref(),
         Some("tool/packages.Example.lock.json")
     );
     assert!(verified
         .findings
         .iter()
         .any(|finding| finding.package_name.eq_ignore_ascii_case("Newtonsoft.Json")));
+    let verified_advisories = verified.nuget_advisories.as_ref().unwrap();
+    assert_eq!(verified_advisories.possible_advisory_count, 0);
+    assert!(verified_advisories.confirmed_advisory_count >= 1);
+    assert!(verified.findings.iter().any(|finding| {
+        finding.package_name.eq_ignore_ascii_case("Newtonsoft.Json")
+            && db
+                .review_finding_detail(manifests.repo.id, &finding.fingerprint, verified_run)
+                .unwrap()
+                .finding
+                .project_references
+                .iter()
+                .any(|project| {
+                    project.project_path == "tool/Example.csproj"
+                        && project.status == crate::core::models::NugetReferenceStatus::Confirmed
+                        && project.resolved_version.as_deref() == Some("12.0.3")
+                        && project.resolution_path.as_deref()
+                            == Some("tool/packages.Example.lock.json")
+                })
+    }));
     assert!(verified
         .overview
         .latest_completed_scan

@@ -86,7 +86,7 @@ export function ReviewWorkspace({ viewsState, onViewsStateChange, initialViewId,
   const initialActiveView = views.find((view) => view.id === initialResolvedViewId) ?? BUILT_IN_REVIEW_VIEWS[0];
   const initialQuery = initialContext?.reviewQuery ?? initialActiveView.query;
   const initialGroup = initialContext?.remediationGroup;
-  const { viewId, setViewId, query, setQuery, presentation, setPresentation, items, total, groupCounts, nextCursor, loading, setLoading, selectedKey, setSelectedKey, focusKey, setFocusKey, inspectorKey, setInspectorKey, inspectorPinned, setInspectorPinned, scrollTop, scrollAnchors, applyPage, applyLocalReviewFinding, captureTableScroll, captureBoardScroll } = useReviewController({ viewId: initialResolvedViewId, query: initialGroup ? { ...initialQuery, filters: { ...initialQuery.filters, packageIdentity: initialGroup } } : initialQuery, presentation: initialContext?.reviewPresentation ?? initialActiveView.presentation, selectedKey: initialContext?.selectedKey, scrollTop: initialContext?.scrollTop, inspectorPinned:initialContext?.inspectorPinned,inspectorKey:initialContext?.inspectorKey,focusKey:initialContext?.focusKey,boardScrollLeft:initialContext?.boardScrollLeft });
+  const { viewId, setViewId, query, setQuery, presentation, setPresentation, items, total, omittedPossibleAdvisories, groupCounts, nextCursor, loading, setLoading, selectedKey, setSelectedKey, focusKey, setFocusKey, inspectorKey, setInspectorKey, inspectorPinned, setInspectorPinned, scrollTop, scrollAnchors, applyPage, applyLocalReviewFinding, captureTableScroll, captureBoardScroll } = useReviewController({ viewId: initialResolvedViewId, query: initialGroup ? { ...initialQuery, filters: { ...initialQuery.filters, packageIdentity: initialGroup } } : initialQuery, presentation: initialContext?.reviewPresentation ?? initialActiveView.presentation, selectedKey: initialContext?.selectedKey, scrollTop: initialContext?.scrollTop, inspectorPinned:initialContext?.inspectorPinned,inspectorKey:initialContext?.inspectorKey,focusKey:initialContext?.focusKey,boardScrollLeft:initialContext?.boardScrollLeft });
   const activeView = views.find((view) => view.id === viewId) ?? BUILT_IN_REVIEW_VIEWS[0];
   const [searchValue, setSearchValue] = useState(initialContext?.reviewQuery?.search ?? activeView.query.search ?? "");
   const [saveOpen, setSaveOpen] = useState(false);
@@ -149,8 +149,9 @@ export function ReviewWorkspace({ viewsState, onViewsStateChange, initialViewId,
   const filtersChanged = JSON.stringify(query.filters) !== JSON.stringify(activeView.query.filters);
   const presentationDirty = JSON.stringify(presentation) !== JSON.stringify(activeView.presentation);
   const reviewSurfaceV2 = import.meta.env.VITE_CVEC_REVIEW_SURFACE_V2 !== "legacy";
-  const isWorkflowBoard = presentation.mode === "board" && presentation.grouping === "reviewState" && !scope.reviewStates.length;
-  const reviewStateRestricted = viewId === "needs-review";
+  const declaredView = Boolean(query.filters.declaredOnly);
+  const isWorkflowBoard = !declaredView && presentation.mode === "board" && presentation.grouping === "reviewState" && !scope.reviewStates.length;
+  const reviewStateRestricted = viewId === "needs-review" || declaredView;
 
   useEffect(() => {
     if (loadedViewId.current === viewId) return;
@@ -483,13 +484,19 @@ export function ReviewWorkspace({ viewsState, onViewsStateChange, initialViewId,
           <Popover><PopoverTrigger render={<Button className="shrink-0" variant="secondary" />}><AppIcon className="size-4" icon={Funnel} />Filters{activeFilterCount ? <Badge variant="secondary">{activeFilterCount}</Badge> : null}</PopoverTrigger><PopoverContent align="end" className="grid w-72 gap-3"><PopoverTitle className="font-semibold">Filter Review</PopoverTitle><Select label="Severity" value={severityFilter || "all"} onValueChange={(value) => {
             const severities = value === "all" ? [] : value.split(",") as Severity[];
             setQuery((current) => ({ ...current, cursor: null, filters: { ...current.filters, severities } }));
-          }}><option value="all">Any severity</option>{query.filters.severities.length > 1 ? <option value={severityFilter}>{query.filters.severities.map((severity) => severity[0] + severity.slice(1).toLowerCase()).join(" and ")}</option> : null}{SEVERITIES.map((severity) => <option key={severity} value={severity}>{severityLabel(severity)}</option>)}</Select><Select label="Review state" value={query.filters.reviewStates[0] ?? "all"} disabled={reviewStateRestricted} disabledReason={reviewStateRestricted ? "Snoozed findings return to this queue at their scheduled time." : undefined} onValueChange={(value) => updateReviewState(value as ReviewState | "all")}><option value="all">Any review state</option><option value="unreviewed">Unreviewed</option><option value="reviewed">Reviewed</option><option value="snoozed">Snoozed</option></Select><Select label="Fix availability" value={query.filters.fixAvailable === null ? "all" : String(query.filters.fixAvailable)} onValueChange={(value) => setQuery((current) => ({ ...current, cursor: null, filters: { ...current.filters, fixAvailable: value === "all" ? null : value === "true" } }))}><option value="all">Any fix state</option><option value="true">Fix available</option><option value="false">No fix listed</option></Select></PopoverContent></Popover>
+          }}><option value="all">Any severity</option>{query.filters.severities.length > 1 ? <option value={severityFilter}>{query.filters.severities.map((severity) => severity[0] + severity.slice(1).toLowerCase()).join(" and ")}</option> : null}{SEVERITIES.map((severity) => <option key={severity} value={severity}>{severityLabel(severity)}</option>)}</Select><Select label="Review state" value={query.filters.reviewStates[0] ?? "all"} disabled={reviewStateRestricted} disabledReason={declaredView ? "Declared matches without lockfile resolution are inspect-only." : reviewStateRestricted ? "Snoozed findings return to this queue at their scheduled time." : undefined} onValueChange={(value) => updateReviewState(value as ReviewState | "all")}><option value="all">Any review state</option><option value="unreviewed">Unreviewed</option><option value="reviewed">Reviewed</option><option value="snoozed">Snoozed</option></Select><Select label="Fix availability" value={query.filters.fixAvailable === null ? "all" : String(query.filters.fixAvailable)} onValueChange={(value) => setQuery((current) => ({ ...current, cursor: null, filters: { ...current.filters, fixAvailable: value === "all" ? null : value === "true" } }))}><option value="all">Any fix state</option><option value="true">Fix available</option><option value="false">No fix listed</option></Select></PopoverContent></Popover>
           <Select containerClassName="min-w-40 flex-1 xl:min-w-0" aria-label="Sort review findings" value={query.sort} onValueChange={(value) => changePrimarySort(value as ReviewSort)}><option value="priority">Priority</option><option value="severity">Severity</option><option value="recent">Recent</option><option value="repository">Repository</option><option value="package">Package</option></Select>
           {reviewSurfaceV2 ? <ReviewPresentationControls presentation={presentation} dirty={presentationDirty} onChange={updatePresentation} onReset={() => updatePresentation(structuredClone(activeView.presentation))} /> : null}
           <Button className="shrink-0" variant="secondary" onClick={() => { setSaveName(`${activeView.name} copy`); setSaveOpen(true); }}><AppIcon className="size-4" icon={FloppyDisk} />Save view</Button>
         </div>
       </div>
 
+      {declaredView ? (
+        <div role="status" className="rounded-md border border-hairline bg-surface-2 px-3 py-2 text-xs text-ink-subtle">
+          Advisory checks for direct NuGet declarations. Results show possible matches and requirements that could not be evaluated.
+          {!loading && omittedPossibleAdvisories > 0 ? <p className="mt-1">The saved reports for the selected repositories omitted {omittedPossibleAdvisories} possible {omittedPossibleAdvisories === 1 ? "match" : "matches"} at the scan report limit.</p> : null}
+        </div>
+      ) : null}
       {!scannerReady && !total && !loading ? <p className="text-xs text-ink-subtle">Prepare the scanner in Settings to check for new findings.</p> : null}
       {loadError && items.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-surface-2 px-3 py-2">
@@ -579,6 +586,7 @@ function FindingInspector({ item, headingRef, resolvedInScanRunId, dataRevision,
   const [loadedDetailKey, setLoadedDetailKey] = useState("");
   const detailError = detailFailure?.key === detailRequestKey ? detailFailure.message : null;
   const finding = loadedDetailKey === detailRequestKey && detail ? detail.finding : item.finding;
+  const isDeclaredOnly = finding.matchEvidence?.kind === "declared_range";
   useEffect(() => {
     let active = true;
     setDetailFailure(null);
@@ -593,7 +601,7 @@ function FindingInspector({ item, headingRef, resolvedInScanRunId, dataRevision,
   }, [detailRequestKey]);
   const sourceUrl = finding.intel?.url ?? finding.sourceUrl;
   const historical = resolvedInScanRunId !== undefined;
-  const fixPlanEnabled = !historical && isFixPlanEnabled(import.meta.env.VITE_CVEC_FIX_PLAN, window.location.search, import.meta.env.DEV);
+  const fixPlanEnabled = !historical && !isDeclaredOnly && isFixPlanEnabled(import.meta.env.VITE_CVEC_FIX_PLAN, window.location.search, import.meta.env.DEV);
   const [remediation, setRemediation] = useState<FindingRemediationProjection | null>(null);
   const [remediationLoading, setRemediationLoading] = useState(false);
   const [remediationError, setRemediationError] = useState<string | null>(null);
@@ -646,7 +654,7 @@ function FindingInspector({ item, headingRef, resolvedInScanRunId, dataRevision,
   const detailState = item.finding.intel || !item.scanRunId || loadedDetailKey === detailRequestKey ? "ready" : detailError ? "error" : "loading";
   const remediationState = !fixPlanEnabled ? "disabled" : !item.scanRunId ? "unavailable" : settledRemediationKey !== remediationRequestKey || remediationLoading ? "loading" : currentRemediation ? "ready" : "error";
   const targetVersion = findingMatchNeedsReview(finding.matchEvidence) ? null : currentRemediation?.scannerReportedTarget ?? finding.fixVersion;
-  const canPlanFix = !historical && finding.state !== "resolved" && item.repoSourceType === "local"
+  const canPlanFix = !historical && !isDeclaredOnly && finding.state !== "resolved" && item.repoSourceType === "local"
     && Boolean(targetVersion && item.scanRunId);
   const canFix = canPlanFix && currentRemediation && currentRemediation.evidenceQuality !== "stale"
     && (currentRemediation.verificationState === "still_detected" || currentRemediation.verificationState === "reappeared");
@@ -656,6 +664,7 @@ function FindingInspector({ item, headingRef, resolvedInScanRunId, dataRevision,
     label: preparingHandoff ? "Checking fix evidence…" : canFix ? "Fix in Chat" : "Analyze in Chat",
     loading: preparingHandoff || mutating,
     analysisReason: canFix || preparingHandoff ? undefined
+      : isDeclaredOnly ? "Declared version ranges need a lockfile or local restore to verify the resolved version before changing the dependency."
       : historical || finding.state === "resolved" ? "Inspect the scan that recorded this historical finding."
       : item.repoSourceType === "github" ? "A fix needs a local checkout. You can analyze the linked repository’s scan here."
       : item.repoSourceType !== "local" ? "A fix needs a local Git checkout."
@@ -667,7 +676,8 @@ function FindingInspector({ item, headingRef, resolvedInScanRunId, dataRevision,
       fingerprint: finding.fingerprint,
       advisoryId: finding.advisoryId,
       packageName: finding.packageName,
-      installedVersion: finding.packageVersion,
+      installedVersion: isDeclaredOnly ? null : finding.packageVersion,
+      ...(isDeclaredOnly ? { declaredRequirement: finding.packageVersion } : {}),
       targetVersion,
       scanRunId: item.scanRunId,
       mode: canFix ? "fix" : "analysis",
@@ -692,8 +702,8 @@ function FindingInspector({ item, headingRef, resolvedInScanRunId, dataRevision,
           finding={finding}
           scanResolution={historical ? { runId: resolvedInScanRunId, previousRunId: item.scanRunId } : undefined}
           priorityReasons={historical ? undefined : item.priorityReasons}
-          reviewState={historical ? undefined : item.reviewState}
-          snoozeUntil={historical ? undefined : item.snoozeUntil}
+          reviewState={historical || isDeclaredOnly ? undefined : item.reviewState}
+          snoozeUntil={historical || isDeclaredOnly ? undefined : item.snoozeUntil}
           onOpenUrl={onOpenUrl}
           remediation={currentRemediation}
           remediationLoading={remediationState === "loading"}
@@ -704,7 +714,7 @@ function FindingInspector({ item, headingRef, resolvedInScanRunId, dataRevision,
           fixPlanEnabled={fixPlanEnabled}
         />
       </div>
-      <div className="flex shrink-0 flex-wrap gap-2 border-t border-hairline bg-surface-1 p-3">{item.reviewState === "unreviewed" && finding.state !== "resolved" ? <Button disabled={mutating} variant="secondary" onClick={onReview}><AppIcon className="size-4" icon={Check} />Mark reviewed</Button> : finding.state !== "resolved" ? <Button disabled={mutating} variant="secondary" onClick={onReturn}>Return to review</Button> : null}{finding.state !== "resolved" ? <Button disabled={mutating} variant="secondary" onClick={onSnooze}><AppIcon className="size-4" icon={Clock} />Snooze</Button> : null}<Button variant="ghost" onClick={() => onOpenRepo(item.repoId)}>Open repo</Button>{sourceUrl ? <Button variant="ghost" onClick={() => onOpenUrl(sourceUrl)}><AppIcon className="size-4" icon={ArrowSquareOut} />Advisory</Button> : null}</div>
+      <div className="flex shrink-0 flex-wrap gap-2 border-t border-hairline bg-surface-1 p-3">{!isDeclaredOnly && item.reviewState === "unreviewed" && finding.state !== "resolved" ? <Button disabled={mutating} variant="secondary" onClick={onReview}><AppIcon className="size-4" icon={Check} />Mark reviewed</Button> : !isDeclaredOnly && finding.state !== "resolved" ? <Button disabled={mutating} variant="secondary" onClick={onReturn}>Return to review</Button> : null}{!isDeclaredOnly && finding.state !== "resolved" ? <Button disabled={mutating} variant="secondary" onClick={onSnooze}><AppIcon className="size-4" icon={Clock} />Snooze</Button> : null}<Button variant="ghost" onClick={() => onOpenRepo(item.repoId)}>Open repo</Button>{sourceUrl ? <Button variant="ghost" onClick={() => onOpenUrl(sourceUrl)}><AppIcon className="size-4" icon={ArrowSquareOut} />Advisory</Button> : null}</div>
     </aside>
   );
 }
@@ -772,6 +782,16 @@ function ReviewEmpty({ searching, filtersChanged, activeViewId, resolvedInScanRu
       title="No current resolutions from these scans"
       description="This view shows resolutions from the latest completed scan of each repository."
     />;
+  }
+
+  if (activeViewId === "possible-declared") {
+    return (
+      <EmptyState
+        icon={ShieldCheckered}
+        title="No saved declared advisory results"
+        description="Unresolved manifest declarations checked against local advisories will appear here when a range overlaps a known advisory."
+      />
+    );
   }
 
   const reviewComplete = activeViewId === "needs-review";

@@ -83,6 +83,24 @@ export function projectReviewLanes(items: ReviewFinding[], grouping: Exclude<Rev
       .filter((lane, index) => index < 3 || lane.totalCount > 0);
   }
   if (grouping === "fixAvailability") return fixedLanes(canonical, [["available", "Fix available"], ["unavailable", "No fix listed"]], (item) => item.finding.fixVersion ? "available" : "unavailable", false, groupCounts?.fixAvailability);
+  if (grouping === "package") {
+    const packageBuckets = new Map<string, { label: string; items: ReviewFinding[]; maxSev: number }>();
+    for (const item of canonical) {
+      const key = `package:${item.finding.packageName.toLowerCase()}`;
+      const sevIndex = SEVERITIES.indexOf(item.finding.severity);
+      const sevRank = sevIndex < 0 ? 0 : SEVERITIES.length - sevIndex;
+      const existing = packageBuckets.get(key);
+      if (existing) {
+        existing.items.push(item);
+        if (sevRank > existing.maxSev) existing.maxSev = sevRank;
+      } else {
+        packageBuckets.set(key, { label: item.finding.packageName, items: [item], maxSev: sevRank });
+      }
+    }
+    return [...packageBuckets.entries()]
+      .sort(([, a], [, b]) => b.maxSev - a.maxSev || b.items.length - a.items.length || a.label.localeCompare(b.label))
+      .map(([id, bucket]) => ({ id, label: bucket.label, mutable: false, items: bucket.items, totalCount: bucket.items.length }));
+  }
   const repositoryBuckets = new Map<string, ReviewFinding[]>();
   const repositoryNames = new Map<string, string>();
   for (const item of canonical) {

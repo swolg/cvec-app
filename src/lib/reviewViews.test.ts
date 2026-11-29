@@ -5,12 +5,14 @@ describe("review views", () => {
   beforeEach(() => window.localStorage.clear());
 
   it("provides the required immutable built-in views", () => {
-    expect(BUILT_IN_REVIEW_VIEWS.map((view) => view.id)).toEqual(["needs-review", "all-open", "critical", "fix-available", "snoozed", "recently-resolved"]);
+    expect(BUILT_IN_REVIEW_VIEWS.map((view) => view.id)).toEqual(["needs-review", "all-open", "possible-declared", "critical", "fix-available", "snoozed", "recently-resolved"]);
     expect(BUILT_IN_REVIEW_VIEWS.every((view) => view.builtIn)).toBe(true);
     expect(BUILT_IN_REVIEW_VIEWS[0].presentation).toMatchObject({ mode: "table" });
     expect(BUILT_IN_REVIEW_VIEWS[0].query.filters).toMatchObject({ reviewStates: ["unreviewed"], scannerStates: ["new", "open"] });
     expect(BUILT_IN_REVIEW_VIEWS[1].query.filters).toMatchObject({ reviewStates: [], scannerStates: ["new", "open"] });
     expect(BUILT_IN_REVIEW_VIEWS[1].presentation).toMatchObject({ mode: "board", grouping: "reviewState" });
+    expect(BUILT_IN_REVIEW_VIEWS[2].query.filters).toMatchObject({ declaredOnly: true });
+    expect(BUILT_IN_REVIEW_VIEWS[2].presentation).toMatchObject({ mode: "table", grouping: "package" });
     expect(BUILT_IN_REVIEW_VIEWS.slice(2).every((view) => view.presentation.mode === "table")).toBe(true);
   });
 

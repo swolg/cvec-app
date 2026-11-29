@@ -3,7 +3,7 @@ import { Clock } from "@phosphor-icons/react";
 
 import { getRepoScanComparison } from "@/lib/api";
 import { formatLastScanStatus, formatTimestamp, incompleteInventoryReason } from "@/lib/format";
-import { formatCoverageWarning } from "@/lib/repositoryWorkspace";
+import { summarizeCoverageWarnings } from "@/lib/repositoryWorkspace";
 import type { RepoOverview, RepoScanComparison, RepoScanRun } from "@/lib/types";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -104,9 +104,17 @@ export function RepositoryScanHistory({ detail, selectedRunId, onSelectRun, onOp
                   ) : null}
                   {selectedRun.sourceRevision ? <p className="mt-2 text-xs text-ink-subtle">Scanned revision {selectedRun.sourceRevision.slice(0, 8)}</p> : null}
                   {selectedRun.coverageWarnings?.length ? (
-                    <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-ink-subtle">
-                      {selectedRun.coverageWarnings.map((warning) => <li key={warning}>{formatCoverageWarning(warning, detail.summary.sourceType)}</li>)}
-                    </ul>
+                    <div className="mt-2 space-y-2 text-xs text-ink-subtle">
+                      {summarizeCoverageWarnings(selectedRun.coverageWarnings, detail.summary.sourceType).groups.map((group) => (
+                        <div key={group.kind}>
+                          <p className="font-medium text-ink">{group.title}</p>
+                          {group.detail ? <p className="mt-0.5">{group.detail}</p> : null}
+                          <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                            {group.items.map((item) => <li key={item} className="[overflow-wrap:anywhere]">{item}</li>)}
+                          </ul>
+                        </div>
+                      ))}
+                    </div>
                   ) : null}
                   {selectedRun.errorMessage ? <p className="mt-2 whitespace-pre-wrap text-xs text-severity-critical [overflow-wrap:anywhere]">{selectedRun.errorMessage}</p> : null}
                 </>

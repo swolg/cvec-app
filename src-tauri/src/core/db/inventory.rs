@@ -1,5 +1,6 @@
 use super::super::models::{
-    AdvisoryDetails, DependencyPage, DependencyQuery, RemediationOpportunity, RepoOverview,
+    AdvisoryDetails, DependencyPage, DependencyQuery, NugetAdvisoryPreview, NugetAdvisoryReport,
+    NugetAdvisorySummary, NugetProject, NugetReferenceStatus, RemediationOpportunity, RepoOverview,
     RepoOverviewMetadata,
 };
 use super::*;
@@ -236,6 +237,15 @@ impl ChatEvidenceReader<'_> {
         else {
             return Ok(None);
         };
+        if fingerprint.starts_with(super::review::DECLARED_NUGET_FINGERPRINT_PREFIX) {
+            return super::review::declared_review_finding_detail_on(
+                self.connection,
+                self.repository.id,
+                fingerprint,
+                run_id,
+            )
+            .map(|item| item.map(|item| (item.finding, scan)));
+        }
         let finding = self.connection.query_row(
             &format!(
                 "SELECT {CHAT_FINDING_COLUMNS}, 'open' FROM vulnerabilities v
@@ -545,6 +555,9 @@ fn chat_finding_from_row(row: &Row<'_>) -> rusqlite::Result<RepoFinding> {
         match_evidence: row
             .get::<_, Option<String>>(15)?
             .and_then(|value| serde_json::from_str(&value).ok()),
+        project_references: Vec::new(),
+        project_references_truncated: false,
+        affected_ranges: Vec::new(),
         state: match state {
             "resolved" => RepoFindingState::Resolved,
             "new" => RepoFindingState::New,
@@ -708,6 +721,65 @@ pub(super) struct CachedDependencyCounts {
     counts: DependencyCounts,
 }
 
+fn nuget_advisory_summary(report: NugetAdvisoryReport) -> NugetAdvisorySummary {
+    let reviewable = |advisory: &&super::super::models::NugetAdvisoryMatch| {
+        advisory.possible_project_count > 0 || advisory.unevaluated_project_count > 0
+    };
+    let reviewable_advisory_count = report.advisories.iter().filter(reviewable).count() as u32;
+    let preview = report
+        .advisories
+        .iter()
+        .filter(reviewable)
+        .take(5)
+        .map(|advisory| {
+            let (status, count) = if advisory.possible_project_count > 0 {
+                (
+                    NugetReferenceStatus::Possible,
+                    advisory.possible_project_count,
+                )
+            } else {
+                (
+                    NugetReferenceStatus::Unevaluated,
+                    advisory.unevaluated_project_count,
+                )
+            };
+            let project_path = (count == 1)
+                .then(|| {
+                    advisory
+                        .projects
+                        .iter()
+                        .find(|project| project.status == status)
+                        .map(|project| project.project_path.clone())
+                })
+                .flatten();
+            NugetAdvisoryPreview {
+                advisory_id: advisory.advisory_id.clone(),
+                package_name: advisory.package_name.clone(),
+                severity: advisory.severity,
+                title: advisory.title.clone(),
+                possible_project_count: advisory.possible_project_count,
+                unevaluated_project_count: advisory.unevaluated_project_count,
+                project_path,
+            }
+        })
+        .collect();
+    NugetAdvisorySummary {
+        advisory_check_available: report.advisory_check_available,
+        advisory_check_error: report.advisory_check_error,
+        total_projects: report.total_projects,
+        resolved_projects: report.resolved_projects,
+        declaration_only_projects: report.declaration_only_projects,
+        checked_declarations: report.checked_declarations,
+        unevaluated_declarations: report.unevaluated_declarations,
+        confirmed_advisory_count: report.confirmed_advisory_count,
+        possible_advisory_count: report.possible_advisory_count,
+        possible_declaration_count: report.possible_declaration_count,
+        reviewable_advisory_count,
+        truncated: report.truncated,
+        preview,
+    }
+}
+
 impl Database {
     pub fn repo_overview(&self, repo_id: i64) -> Result<RepoOverview, Error> {
         const HISTORY_LIMIT: usize = 12;
@@ -736,14 +808,20 @@ impl Database {
             opportunities: Vec::new(),
         };
         let mut findings = Vec::new();
-        let mut nuget_projects = Vec::new();
+        let mut nuget_project_count = 0;
+        let mut nuget_advisories = None;
         if let Some(scan) = metadata.latest_completed_scan.as_ref() {
-            let projects: String = tx.query_row(
-                "SELECT nuget_projects_json FROM scan_runs WHERE repo_id = ?1 AND id = ?2",
+            let (project_count, advisories): (u32, Option<String>) = tx.query_row(
+                "SELECT json_array_length(nuget_projects_json), nuget_advisories_json FROM scan_runs WHERE repo_id = ?1 AND id = ?2",
                 params![repo_id, scan.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            nuget_projects = serde_json::from_str(&projects)?;
+            nuget_project_count = project_count;
+            nuget_advisories = advisories
+                .as_deref()
+                .map(serde_json::from_str::<NugetAdvisoryReport>)
+                .transpose()?
+                .map(nuget_advisory_summary);
             (
                 metadata.package_count,
                 metadata.affected_count,
@@ -768,8 +846,29 @@ impl Database {
             findings,
             scan_history,
             overview: metadata,
-            nuget_projects,
+            nuget_project_count,
+            nuget_advisories,
         })
+    }
+
+    pub fn repo_nuget_projects(
+        &self,
+        repo_id: i64,
+        scan_run_id: i64,
+    ) -> Result<Vec<NugetProject>, Error> {
+        let json: String = self
+            .connect()?
+            .query_row(
+                "SELECT s.nuget_projects_json FROM scan_runs s JOIN repos r ON r.id=s.repo_id
+             WHERE s.repo_id=?1 AND s.id=?2 AND r.is_active=1 AND s.status='completed'",
+                params![repo_id, scan_run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                Error::App("NuGet project evidence from this scan is unavailable.".into())
+            })?;
+        Ok(serde_json::from_str(&json)?)
     }
     pub fn dependency_page(
         &self,

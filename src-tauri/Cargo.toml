@@ -20,7 +20,8 @@ performance-profiler = ["tauri/devtools"]
 
 [dependencies]
 caseless = "0.2.2"
-deno_semver = "0.10.1"
+# Keep npm range parsing on the last release line without hipstr.
+deno_semver = "0.6.1"
 flate2 = "1.1.9"
 futures = "0.3.32"
 getrandom = "0.4.2"

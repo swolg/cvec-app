@@ -114,6 +114,20 @@ pub async fn get_repo_overview(
 }
 
 #[tauri::command]
+pub async fn list_repository_nuget_projects(
+    state: State<'_, SharedState>,
+    repo_id: i64,
+    scan_run_id: i64,
+) -> Result<Vec<crate::core::models::NugetProject>, String> {
+    let db = state.0.db.clone();
+    crate::runtime::run(move || {
+        db.repo_nuget_projects(repo_id, scan_run_id)
+            .map_err(|cause| cause.to_string())
+    })
+    .await?
+}
+
+#[tauri::command]
 pub async fn list_repository_assets(
     state: State<'_, SharedState>,
     repo_id: i64,

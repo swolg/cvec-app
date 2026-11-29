@@ -321,6 +321,44 @@ describe("ReviewWorkspace", () => {
     expect(onContinueInChat).toHaveBeenCalledWith(expect.objectContaining({ mode: "analysis", scanRunId: 10 }));
   });
 
+  it("loads declared project references on selection and hands off the original scan", async () => {
+    const fingerprint = "declared:nuget:example.library|ghsa-fixture";
+    const item: ReviewFinding = {
+      ...finding,
+      finding: {
+        ...finding.finding,
+        fingerprint,
+        advisoryId: "GHSA-fixture",
+        packageName: "Example.Library",
+        packageType: "dotnet",
+        packageVersion: "[1.0.0,2.0.0)",
+        matchEvidence: { kind: "declared_range", relativePath: "App.csproj" },
+      },
+    };
+    const onContinueInChat = vi.fn();
+    vi.mocked(listReviewFindings).mockResolvedValue({ ...reviewPage([item]), omittedPossibleAdvisories: 1 });
+    vi.mocked(getReviewFindingDetail).mockResolvedValue({
+      ...item,
+      finding: { ...item.finding, projectReferences: [{
+        projectPath: "App.csproj", status: "possible", targetFramework: "net8.0", requirement: "[1.0.0,2.0.0)",
+        requirementPath: "App.csproj", conditional: true, resolvedVersion: null, resolutionPath: null,
+      }] },
+    });
+    render(<ReviewWorkspace viewsState={defaultReviewViewsState()} onViewsStateChange={() => {}} initialViewId="possible-declared" scannerReady onOpenRepo={() => {}} onOpenUrl={() => {}} onContinueInChat={onContinueInChat} onError={() => {}} />);
+    const row = await screen.findByRole("row", { name: /GHSA-fixture/ });
+    expect(getReviewFindingDetail).not.toHaveBeenCalled();
+    expect(screen.getByText(/omitted 1 possible match/)).toBeInTheDocument();
+    fireEvent.click(row);
+    expect(await screen.findByRole("heading", { name: "Project & manifest references (1)" })).toBeInTheDocument();
+    expect(screen.getByText("net8.0")).toBeInTheDocument();
+    expect(getReviewFindingDetail).toHaveBeenCalledWith(1, fingerprint, 10, undefined);
+    fireEvent.click(await screen.findByRole("button", { name: "Analyze in Chat" }));
+    expect(onContinueInChat).toHaveBeenCalledWith(expect.objectContaining({
+      fingerprint, mode: "analysis", scanRunId: 10, installedVersion: null,
+      declaredRequirement: "[1.0.0,2.0.0)", targetVersion: null,
+    }));
+  });
+
   it("renders the calm completion state without treating built-in filters as search", async () => {
     vi.mocked(listReviewFindings).mockResolvedValue(reviewPage([]));
     renderWorkspace();

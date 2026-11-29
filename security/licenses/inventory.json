@@ -3,7 +3,7 @@
   "scope": "Declared licenses for all locked npm installations and Cargo packages, including development and non-macOS dependencies. No dependency source or binaries are bundled in this repository.",
   "lockfiles": {
     "package-lock.json": "032a9febb1a2adcc97540997faad14421563f534c4a47767fc1f54c86cedc1cf",
-    "src-tauri/Cargo.lock": "6785d4eb4cd4281438b1fec2d2670b17d49a3213268344404e127c7b3ffeb0bd"
+    "src-tauri/Cargo.lock": "dbfc9121d79577921a17657d1817eccdcd8f747156ce1db5c2c9ac9b19acf306"
   },
   "npm": [
     {
@@ -3179,18 +3179,6 @@
       "license": "MIT OR Apache-2.0"
     },
     {
-      "name": "capacity_builder_macros",
-      "version": "0.3.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT"
-    },
-    {
-      "name": "capacity_builder",
-      "version": "0.5.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT"
-    },
-    {
       "name": "cargo_metadata",
       "version": "0.19.2",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -3402,19 +3390,19 @@
     },
     {
       "name": "deno_error_macro",
-      "version": "0.7.3",
+      "version": "0.5.7",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license": "MIT"
     },
     {
       "name": "deno_error",
-      "version": "0.7.3",
+      "version": "0.5.7",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license": "MIT"
     },
     {
       "name": "deno_semver",
-      "version": "0.10.1",
+      "version": "0.6.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license": "MIT"
     },
@@ -3517,12 +3505,6 @@
     {
       "name": "dyn-clone",
       "version": "1.0.20",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
-      "name": "ecow",
-      "version": "0.2.6",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license": "MIT OR Apache-2.0"
     },
@@ -3911,12 +3893,6 @@
       "license": "MIT OR Apache-2.0"
     },
     {
-      "name": "hipstr",
-      "version": "0.6.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
       "name": "html5ever",
       "version": "0.39.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -4260,7 +4236,7 @@
     },
     {
       "name": "monch",
-      "version": "0.6.0",
+      "version": "0.5.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license": "MIT"
     },
@@ -4871,12 +4847,6 @@
       "license": "MIT OR Apache-2.0"
     },
     {
-      "name": "serde_bytes",
-      "version": "0.11.19",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
       "name": "serde_core",
       "version": "1.0.229",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -5055,12 +5025,6 @@
       "version": "0.5.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license": "MIT"
-    },
-    {
-      "name": "sptr",
-      "version": "0.3.2",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "license": "MIT OR Apache-2.0"
     },
     {
       "name": "sqlite-wasm-rs",

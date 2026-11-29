@@ -10,8 +10,10 @@ import {
   parseProviderConnectionSnapshot,
   parseRepoAssets,
   parseRepoOverview,
+  parseRepositoryNugetProjects,
   parseRepositoryChatContext,
   parseRepositoryChatScanStatus,
+  parseReviewFinding,
   parseReviewPage,
   parseScanActivity,
 } from "./contracts";
@@ -44,6 +46,39 @@ describe("backend payload contracts", () => {
     expect(() => parseRepoOverview({ ...detail, overview: { ...detail.overview, affectedCount: -1 } })).toThrow(/malformed/i);
     expect(() => parseRepoOverview({ ...detail, overview: { ...detail.overview, opportunities: [{}] } })).toThrow(/malformed/i);
     expect(() => parseRepoOverview({ ...detail, scanHistory: [{ id: 1, status: "maybe", startedAt: "now" }] })).toThrow(/malformed/i);
+  });
+
+  it("validates scan-specific NuGet projects and compact advisory previews", () => {
+    const projects = [{
+      path: "tools/Worker/Worker.csproj",
+      frameworks: ["net8.0"],
+      declarations: [{
+        name: "Example.Library", requirement: "[1.0.0,2.0.0)", requirementPath: "Directory.Packages.props",
+        conditional: true, targetFramework: "net8.0", evaluationStatus: "possible_match",
+      }],
+      resolutionPath: null,
+    }];
+    const overview = {
+      ...emptyRepoOverview(READY_SNAPSHOT.repos[0]),
+      nugetProjectCount: 1,
+      nugetAdvisories: {
+        advisoryCheckAvailable: true, advisoryCheckError: null,
+        totalProjects: 1, resolvedProjects: 0, declarationOnlyProjects: 1,
+        checkedDeclarations: 1, unevaluatedDeclarations: 0,
+        confirmedAdvisoryCount: 0, possibleAdvisoryCount: 1, possibleDeclarationCount: 1,
+        reviewableAdvisoryCount: 1, truncated: false,
+        preview: [{
+          advisoryId: "GHSA-example-0001", packageName: "Example.Library", title: "Fixture advisory", severity: "HIGH",
+          possibleProjectCount: 1, unevaluatedProjectCount: 0, projectPath: projects[0].path,
+        }],
+      },
+    };
+    expect(parseRepoOverview(overview).nugetAdvisories?.preview).toHaveLength(1);
+    expect(parseRepositoryNugetProjects(projects)).toEqual(projects);
+    expect(() => parseRepositoryNugetProjects([{ ...projects[0], declarations: [{ ...projects[0].declarations[0], evaluationStatus: "guessed" }] }])).toThrow(/malformed/i);
+    expect(() => parseRepositoryNugetProjects([{ ...projects[0], declarations: [{ ...projects[0].declarations[0], targetFramework: 8 }] }])).toThrow(/malformed/i);
+    expect(() => parseRepoOverview({ ...overview, nugetAdvisories: { ...overview.nugetAdvisories, checkedDeclarations: -1 } })).toThrow(/malformed/i);
+    expect(() => parseRepoOverview({ ...overview, nugetAdvisories: { ...overview.nugetAdvisories, preview: [{ ...overview.nugetAdvisories.preview[0], projectPath: 1 }] } })).toThrow(/malformed/i);
   });
 
   it("validates paged dependencies with the recorded scan and package identities", () => {
@@ -187,5 +222,55 @@ describe("backend payload contracts", () => {
     expect(parseProviderConnectionSnapshot(grok).connection.driver).toBe("grok");
     expect(() => parseProviderConnectionSnapshot({ ...snapshot, schemaVersion: 2 })).toThrow(/unsupported/i);
     expect(() => parseProviderConnectionSnapshot({ ...snapshot, error: { code: "raw_secret", message: "bad", retryable: false } })).toThrow(/malformed/i);
+  });
+
+  it("validates declared-range review findings and project references", () => {
+    const valid = {
+      repoId: 1,
+      repoName: "dotnet-app",
+      repoSourceType: "github",
+      scanRunId: 4,
+      scannedAt: "2026-11-29T12:00:00Z",
+      reviewState: "unreviewed",
+      reviewedAt: null,
+      snoozeUntil: null,
+      reviewNote: null,
+      knownExploited: false,
+      ransomwareKnown: false,
+      materialChange: null,
+      priorityReasons: ["HIGH severity", "Some permitted versions affected"],
+      finding: {
+        fingerprint: "declared:nuget:newtonsoft.json|ghsa-5crp-9r3c-p9vr",
+        advisoryId: "GHSA-5crp-9r3c-p9vr",
+        packageName: "Newtonsoft.Json",
+        packageVersion: "12.0.3",
+        packageType: "dotnet",
+        packageUrl: null,
+        severity: "HIGH",
+        fixVersion: "13.0.1",
+        title: "Advisory",
+        sourceUrl: null,
+        matchEvidence: { kind: "declared_range", relativePath: "App.csproj" },
+        affectedRanges: ["<13.0.1"],
+        projectReferences: [{
+          projectPath: "App.csproj",
+          status: "possible",
+          overlap: "some_permitted",
+          requirement: "12.0.3",
+          requirementPath: "App.csproj",
+          conditional: false,
+          resolvedVersion: null,
+          resolutionPath: null,
+        }],
+        state: "open",
+        intel: null,
+        reviewState: "unreviewed",
+        reviewedAt: null,
+        snoozeUntil: null,
+        reviewNote: null,
+      },
+    };
+    expect(parseReviewFinding(valid).finding.projectReferences).toHaveLength(1);
+    expect(() => parseReviewFinding({ ...valid, finding: { ...valid.finding, projectReferences: [{ projectPath: "App.csproj", status: "bogus", conditional: false }] } })).toThrow(/malformed/i);
   });
 });

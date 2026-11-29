@@ -10,14 +10,16 @@ import {
   ShieldCheck,
   ShieldWarning,
   Trash,
+  Warning,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ListBox, ListBoxItem } from "react-aria-components/ListBox";
 import { ListLayout, Virtualizer } from "react-aria-components/Virtualizer";
 
 import { RepositoryArtifacts } from "./RepositoryArtifacts";
+import { RepositoryCoverage } from "./RepositoryCoverage";
 import { RepositoryDependencies } from "./RepositoryDependencies";
-import { RepositoryNugetProjects } from "./RepositoryNugetProjects";
+import { nugetDeclarationSummaryText } from "./RepositoryNugetProjects";
 import { RepositoryProducts } from "./RepositoryProducts";
 import { RepositoryScanHistory } from "./RepositoryScanHistory";
 import { AppIcon } from "@/components/ui/app-icon";
@@ -29,8 +31,8 @@ import { SearchField, Select, Tabs } from "@/components/ui/form-controls";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/overlays";
 import { getRepoOverview, removeRemoteRepository } from "@/lib/api";
 import { formatRelativeTimestamp, formatTimestamp } from "@/lib/format";
-import { bundledToolLabel } from "@/lib/findingMatch";
-import { deriveRepositoryMonitoring, formatCoverageWarning, RepositoryOverviewCache } from "@/lib/repositoryWorkspace";
+import { bundledToolLabel, declaredNugetFingerprint } from "@/lib/findingMatch";
+import { deriveRepositoryMonitoring, hasCompleteScanCoverage, RepositoryOverviewCache, summarizeCoverageWarnings } from "@/lib/repositoryWorkspace";
 import type {
   AppSnapshot,
   RemediationOpportunity,
@@ -45,7 +47,7 @@ import type {
   Severity,
 } from "@/lib/types";
 
-export type DetailTab = "overview" | "dependencies" | "history" | "artifacts" | "settings";
+export type DetailTab = "overview" | "dependencies" | "coverage" | "history" | "artifacts" | "settings";
 type InventorySort = "attention" | "freshness" | "changes" | "name";
 
 interface RepositoryWorkspaceProps {
@@ -414,8 +416,27 @@ function RepositoryDetail({ detail, dependencyRevision, refreshingInventory, sel
   const lastSuccessfulScan = detail.overview.latestCompletedScan;
   const monitoring = deriveRepositoryMonitoring(selectedRepo, detail.latestScan, schedule, Date.now(), lastSuccessfulScan);
   const scanActionLabel = isScanning ? "View scan" : monitoring.state === "failed" ? "Retry scan" : "Scan repo";
-  function openReview(section: DetailTab, packageIdentity?: string, findingFingerprint?: string, remediationGroup?: ReviewOpenRequest["remediationGroup"]) {
-    onOpenReview({ repositoryId: selectedRepo.id, packageIdentity, findingFingerprint, remediationGroup, origin: { repositoryId: selectedRepo.id, section } });
+  const hasManifests = Boolean(detail.nugetProjectCount);
+  const hasCoverageGaps = lastSuccessfulScan !== null && !hasCompleteScanCoverage(lastSuccessfulScan);
+  const resolvedPackageCount = lastSuccessfulScan?.packageCount ?? detail.overview.packageCount;
+  function openReview(
+    section: DetailTab,
+    packageIdentity?: string,
+    findingFingerprint?: string,
+    remediationGroup?: ReviewOpenRequest["remediationGroup"],
+    declaredOnly?: boolean,
+  ) {
+    onOpenReview({
+      repositoryId: selectedRepo.id,
+      packageIdentity,
+      findingFingerprint,
+      remediationGroup,
+      declaredOnly,
+      origin: { repositoryId: selectedRepo.id, section },
+    });
+  }
+  function openCoverage() {
+    onTabChange("coverage");
   }
   return (
     <div className="repository-detail-pane flex h-full min-h-0 min-w-0 flex-col">
@@ -426,33 +447,82 @@ function RepositoryDetail({ detail, dependencyRevision, refreshingInventory, sel
         </div>
         <p className="mt-2 text-xs text-ink-subtle">{monitoring.reason}</p>
       </header>
-      <div className="shrink-0 overflow-x-auto border-b border-hairline px-4 pt-2"><Tabs label="Repository sections" value={tab} onValueChange={onTabChange} options={[{ value: "overview", label: "Overview" }, { value: "dependencies", label: "Dependencies" }, { value: "history", label: "Scan history" }, { value: "artifacts", label: "Artifacts" }, { value: "settings", label: "Source" }]} /></div>
+      <div className="shrink-0 overflow-x-auto border-b border-hairline px-4 pt-2">
+        <Tabs
+          label="Repository sections"
+          value={tab}
+          onValueChange={onTabChange}
+          options={[
+            { value: "overview", label: "Overview" },
+            { value: "dependencies", label: "Dependencies" },
+            {
+              value: "coverage",
+              label: (
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Coverage</span>
+                  {hasCoverageGaps ? (
+                    <span aria-hidden className="size-1.5 rounded-full bg-[color:var(--severity-high)]" />
+                  ) : null}
+                </span>
+              ),
+            },
+            { value: "history", label: "Scan history" },
+            { value: "artifacts", label: "Artifacts" },
+            { value: "settings", label: "Source" },
+          ]}
+        />
+      </div>
       <div data-repository-scroll onScroll={(event) => onScroll(event.currentTarget.scrollTop)} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 [scrollbar-gutter:stable]">
-        {tab === "overview" ? <Overview detail={detail} lastSuccessfulScan={lastSuccessfulScan} monitoring={monitoring} onOpenReview={(pkg, fingerprint, group) => openReview("overview", pkg, fingerprint, group)} /> : null}
-        {tab === "dependencies" ? lastSuccessfulScan ? (
-          <>
-          {detail.nugetProjects?.length ? <RepositoryNugetProjects key={lastSuccessfulScan.id} projects={detail.nugetProjects} /> : null}
-          <RepositoryDependencies
-            key={`${selectedRepo.id}:${packageLinkSequence ?? 0}`}
-            packageLinkSequence={packageLinkSequence}
-            repoId={selectedRepo.id}
-            scanRunId={lastSuccessfulScan.id}
-            dependencyRevision={dependencyRevision}
-            refreshingInventory={refreshingInventory}
-            query={packageQuery}
-            exactPackage={exactPackage}
-            onClearLinkedPackage={onClearLinkedPackage}
-            onQueryChange={onPackageQueryChange}
-            onRefreshOverview={onRefreshOverview}
-            onOpenReview={(pkg) => onOpenReview({
-              repositoryId: selectedRepo.id,
-              packageIdentity: pkg.name,
-              installedPackage: { anyFix: true, packageName: pkg.name, packageUrl: pkg.packageUrl, packageType: pkg.packageType, installedVersion: pkg.version, fixVersion: null },
-              origin: { repositoryId: selectedRepo.id, section: "dependencies" },
-            })}
+        {tab === "overview" ? (
+          <Overview
+            key={`${selectedRepo.id}:${lastSuccessfulScan?.id ?? 0}`}
+            detail={detail}
+            lastSuccessfulScan={lastSuccessfulScan}
+            monitoring={monitoring}
+            onOpenCoverage={openCoverage}
+            onOpenReview={(pkg, fingerprint, group, declaredOnly) => openReview("overview", pkg, fingerprint, group, declaredOnly)}
           />
-          </>
+        ) : null}
+        {tab === "dependencies" ? lastSuccessfulScan ? (
+          <div className="grid min-w-0 gap-3">
+            {resolvedPackageCount === 0 && hasManifests ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface-1 px-4 py-2.5 text-xs">
+                <span className="text-ink-subtle">
+                  No resolved packages were recorded. {detail.nugetProjectCount} .NET project {detail.nugetProjectCount === 1 ? "manifest was" : "manifests were"} inspected in Coverage.
+                </span>
+                <Button className="shrink-0" size="xs" variant="ghost" onClick={openCoverage}>
+                  Open Coverage <AppIcon className="size-3.5" icon={ArrowRight} />
+                </Button>
+              </div>
+            ) : null}
+            <RepositoryDependencies
+              key={`${selectedRepo.id}:${packageLinkSequence ?? 0}`}
+              packageLinkSequence={packageLinkSequence}
+              repoId={selectedRepo.id}
+              scanRunId={lastSuccessfulScan.id}
+              dependencyRevision={dependencyRevision}
+              refreshingInventory={refreshingInventory}
+              query={packageQuery}
+              exactPackage={exactPackage}
+              onClearLinkedPackage={onClearLinkedPackage}
+              onQueryChange={onPackageQueryChange}
+              onRefreshOverview={onRefreshOverview}
+              onOpenReview={(pkg) => onOpenReview({
+                repositoryId: selectedRepo.id,
+                packageIdentity: pkg.name,
+                installedPackage: { anyFix: true, packageName: pkg.name, packageUrl: pkg.packageUrl, packageType: pkg.packageType, installedVersion: pkg.version, fixVersion: null },
+                origin: { repositoryId: selectedRepo.id, section: "dependencies" },
+              })}
+            />
+          </div>
         ) : <EmptyState icon={Package} title="No completed scan yet" description="Run a repository scan to see its dependencies." /> : null}
+        {tab === "coverage" ? (
+          <RepositoryCoverage
+            detail={detail}
+            lastSuccessfulScan={lastSuccessfulScan}
+            onOpenDeclaredReview={() => openReview("coverage", undefined, undefined, undefined, true)}
+          />
+        ) : null}
         {tab === "history" ? <RepositoryScanHistory
           key={selectedRepo.id}
           detail={detail}
@@ -471,30 +541,161 @@ function RepositoryDetail({ detail, dependencyRevision, refreshingInventory, sel
   );
 }
 
-function Overview({ detail, lastSuccessfulScan, monitoring, onOpenReview }: { detail: RepoOverview; lastSuccessfulScan: RepoScanRun | null; monitoring: ReturnType<typeof deriveRepositoryMonitoring>; onOpenReview: (packageIdentity?: string, fingerprint?: string, remediationGroup?: ReviewOpenRequest["remediationGroup"]) => void }) {
+function Overview({ detail, lastSuccessfulScan, monitoring, onOpenCoverage, onOpenReview }: { detail: RepoOverview; lastSuccessfulScan: RepoScanRun | null; monitoring: ReturnType<typeof deriveRepositoryMonitoring>; onOpenCoverage: () => void; onOpenReview: (packageIdentity?: string, fingerprint?: string, remediationGroup?: ReviewOpenRequest["remediationGroup"], declaredOnly?: boolean) => void }) {
   const { opportunities, affectedCount, opportunityCount, openFindingCount } = detail.overview;
   const preview = detail.findings;
+  const nugetAdvisories = detail.nugetAdvisories ?? null;
+  const declaredAdvisoryCount = nugetAdvisories?.reviewableAdvisoryCount ?? 0;
+  const [findingsTab, setFindingsTab] = useState<"confirmed" | "declared">(() =>
+    preview.length === 0 && declaredAdvisoryCount > 0 ? "declared" : "confirmed",
+  );
   if (!lastSuccessfulScan) return <EmptyState icon={ShieldWarning} title="No trusted scan evidence yet" description="Run a local scan to establish the repository baseline." />;
   const packageCount = lastSuccessfulScan.packageCount ?? detail.overview.packageCount;
+  const possibleNugetCount = nugetAdvisories?.possibleAdvisoryCount ?? 0;
+  const inventoryDetail = possibleNugetCount > 0
+    ? `${affectedCount} affected · ${possibleNugetCount} possible ${possibleNugetCount === 1 ? "advisory" : "advisories"}`
+    : `${affectedCount} affected`;
+  const coverageSummary = summarizeCoverageWarnings(
+    lastSuccessfulScan.coverageWarnings,
+    detail.summary.sourceType,
+  );
+  const activeFindingsTab = declaredAdvisoryCount > 0 ? findingsTab : "confirmed";
+  const declaredPreview = nugetAdvisories?.preview ?? [];
+  const findingsCount = activeFindingsTab === "declared" ? declaredAdvisoryCount : openFindingCount;
   return (
     <div className="grid gap-4">
       <section className="repository-evidence-metrics grid gap-2">
         <EvidenceMetric label="Last successful scan" value={monitoring.lastSuccessfulScanAt ? formatRelativeTimestamp(monitoring.lastSuccessfulScanAt) : "Unavailable"} detail={lastSuccessfulScan.finishedAt ? formatTimestamp(lastSuccessfulScan.finishedAt) : undefined} />
-        <EvidenceMetric label="Last scanned inventory" value={`${packageCount} package${packageCount === 1 ? "" : "s"}`} detail={`${affectedCount} affected`} />
+        <EvidenceMetric label="Last scanned inventory" value={`${packageCount} package${packageCount === 1 ? "" : "s"}`} detail={inventoryDetail} />
         <EvidenceMetric label="Since comparison" value={`+${totalNew(detail.summary)} / −${totalResolved(detail.summary)}`} detail={detail.previousScan ? "New / resolved findings" : "Baseline scan"} />
         <EvidenceMetric label="Scanned revision" value={shortSha(lastSuccessfulScan.sourceRevision) ?? "Not recorded"} detail={detail.summary.sourceType === "github" && detail.summary.lastRemoteCommitSha ? "Latest known on GitHub · " + shortSha(detail.summary.lastRemoteCommitSha) : lastSuccessfulScan.sourceDirty ? "Includes local changes" : undefined} />
       </section>
-      {lastSuccessfulScan.coverageWarnings?.length ? (
-        <section className="rounded-lg border border-hairline bg-surface-1 px-4 py-3">
-          <h3 className="text-sm font-semibold text-ink">Incomplete package coverage</h3>
-          <ul className="mt-2 list-disc space-y-1 break-words pl-4 text-xs text-ink-subtle">
-            {lastSuccessfulScan.coverageWarnings.map((warning) => <li key={warning}>{formatCoverageWarning(warning, detail.summary.sourceType)}</li>)}
-          </ul>
+      {!hasCompleteScanCoverage(lastSuccessfulScan) ? (
+        <section
+          aria-label="Coverage summary"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface-1 px-4 py-2.5"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+            <AppIcon className="size-4 shrink-0 text-[color:var(--badge-warning-fg)]" icon={Warning} />
+            <span className="font-semibold text-ink">Incomplete coverage</span>
+            <span aria-hidden className="text-ink-tertiary">·</span>
+            <span className="text-ink-subtle">{coverageSummary.summaryLine || "The stored scan evidence is incomplete."}</span>
+          </div>
+          <Button className="shrink-0" size="xs" variant="ghost" onClick={onOpenCoverage}>
+            Coverage details <AppIcon className="size-3.5" icon={ArrowRight} />
+          </Button>
         </section>
       ) : null}
       <RepositoryRiskTrend runs={detail.scanHistory} />
       <section className="rounded-lg border border-hairline bg-surface-1"><div className="flex items-start justify-between gap-3 border-b border-hairline px-4 py-3"><div><h3 className="text-sm font-semibold text-ink">Remediation opportunities</h3><p className="mt-1 text-xs text-ink-subtle">Review findings grouped by package and target version.</p></div>{opportunities.length ? <Badge variant="outline">{opportunityCount}</Badge> : null}</div>{opportunities.length ? <div className="divide-y divide-hairline">{opportunities.map((item) => <RemediationRow key={item.key} item={item} onOpen={() => onOpenReview(item.packageName, item.fingerprints[0], { packageName: item.packageName, packageUrl: item.packageUrl, packageType: item.packageType, installedVersion: item.installedVersion, fixVersion: item.fixVersion, preferredFingerprint: item.fingerprints[0] })} />)}</div> : <p className="px-4 py-5 text-sm text-ink-subtle">No supported package fix target is recorded for current findings.</p>}</section>
-      <section className="rounded-lg border border-hairline bg-surface-1"><div className="flex items-start justify-between gap-3 border-b border-hairline px-4 py-3"><div><h3 className="text-sm font-semibold text-ink">Recent repository findings</h3><p className="mt-1 text-xs text-ink-subtle">Open findings from the last successful scan.</p></div><Button size="sm" variant="ghost" onClick={() => onOpenReview()}>Open {openFindingCount} in Review <AppIcon className="size-4" icon={ArrowRight} /></Button></div>{preview.length ? <div className="divide-y divide-hairline">{preview.map((finding) => <FindingPreview key={finding.fingerprint} finding={finding} onOpen={() => onOpenReview(finding.packageName, finding.fingerprint)} />)}</div> : <p className="px-4 py-5 text-sm text-ink-subtle">No open findings in the scanned inventory.</p>}</section>
+      <section className="rounded-lg border border-hairline bg-surface-1">
+        <div className="border-b border-hairline px-4 py-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-ink">Recent repository findings</h3>
+              <p className="mt-1 text-xs text-ink-subtle">
+                {declaredAdvisoryCount > 0
+                  ? "Confirmed findings and declared advisory checks from the latest scan."
+                  : "Open findings from the last successful scan."}
+              </p>
+            </div>
+            <Button
+              className="shrink-0"
+              size="sm"
+              variant="ghost"
+              onClick={() => onOpenReview(undefined, undefined, undefined, activeFindingsTab === "declared")}
+            >
+              {findingsCount > 0 ? `Open ${findingsCount} in Review` : "Open in Review"}{" "}
+              <AppIcon className="size-4" icon={ArrowRight} />
+            </Button>
+          </div>
+          {declaredAdvisoryCount > 0 ? (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-md border border-hairline bg-surface-2 p-0.5" role="group" aria-label="Repository findings evidence">
+                <Button
+                  size="xs"
+                  variant={activeFindingsTab === "confirmed" ? "secondary" : "ghost"}
+                  aria-pressed={activeFindingsTab === "confirmed"}
+                  onClick={() => setFindingsTab("confirmed")}
+                >
+                  Confirmed ({openFindingCount})
+                </Button>
+                <Button
+                  size="xs"
+                  variant={activeFindingsTab === "declared" ? "secondary" : "ghost"}
+                  aria-pressed={activeFindingsTab === "declared"}
+                  onClick={() => setFindingsTab("declared")}
+                >
+                  Declared ({possibleNugetCount} possible)
+                </Button>
+              </div>
+              <span className="text-xs text-ink-subtle">
+                {activeFindingsTab === "declared"
+                  ? "Direct declarations without lockfile resolution"
+                  : "Verified against resolved scan inventory"}
+              </span>
+            </div>
+          ) : null}
+        </div>
+        {activeFindingsTab === "declared" ? (
+          <>
+            <div className="divide-y divide-hairline">
+              {declaredPreview.map((advisory) => {
+                const possible = advisory.possibleProjectCount > 0;
+                const projectCount = possible ? advisory.possibleProjectCount : advisory.unevaluatedProjectCount;
+                const projectLabel = projectCount === 1 ? advisory.projectPath ?? "1 project" : `${projectCount} projects`;
+                return (
+                  <Button
+                    key={`${advisory.packageName.toLowerCase()}:${advisory.advisoryId.toLowerCase()}`}
+                    className="h-auto w-full justify-start rounded-none px-4 py-3 text-left whitespace-normal hover:bg-row-hover-surface focus-visible:ring-inset"
+                    type="button"
+                    variant="ghost"
+                    onClick={() => onOpenReview(advisory.packageName, declaredNugetFingerprint(advisory.packageName, advisory.advisoryId), undefined, true)}
+                  >
+                    <Badge className="min-w-20 justify-center" variant={severityVariant(advisory.severity)}>{advisory.severity}</Badge>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-sm font-semibold text-ink">{advisory.advisoryId}</span>
+                        <Badge variant={possible ? "warning" : "outline"}>{possible ? "Possible match" : "Could not evaluate"}</Badge>
+                      </span>
+                      <span className="mt-1 block truncate text-xs text-ink-subtle">
+                        {advisory.title ?? advisory.packageName}
+                      </span>
+                    </span>
+                    <span className="hidden shrink-0 items-center gap-1.5 text-xs text-ink-subtle sm:flex">
+                      <span className="max-w-44 truncate font-medium text-ink-muted">{advisory.packageName}</span>
+                      <span aria-hidden>·</span>
+                      <span className="max-w-48 truncate">{projectLabel}</span>
+                    </span>
+                    <AppIcon className="size-4 shrink-0 text-ink-subtle" icon={ArrowRight} />
+                  </Button>
+                );
+              })}
+            </div>
+            {declaredAdvisoryCount > declaredPreview.length ? (
+              <div className="border-t border-hairline px-4 py-2 text-xs text-ink-subtle">
+                Showing {declaredPreview.length} of {declaredAdvisoryCount} declared advisory results
+              </div>
+            ) : null}
+          </>
+        ) : preview.length ? (
+          <div className="divide-y divide-hairline">
+            {preview.map((finding) => <FindingPreview key={finding.fingerprint} finding={finding} onOpen={() => onOpenReview(finding.packageName, finding.fingerprint)} />)}
+          </div>
+        ) : (
+          <p className="px-4 py-5 text-sm text-ink-subtle">No open findings in the scanned inventory.</p>
+        )}
+        {nugetAdvisories && (declaredAdvisoryCount === 0 || !nugetAdvisories.advisoryCheckAvailable || nugetAdvisories.unevaluatedDeclarations > 0) ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline px-4 py-2 text-xs text-ink-subtle">
+            <span>{nugetDeclarationSummaryText(nugetAdvisories)}</span>
+            {detail.nugetProjectCount ? (
+              <Button className="shrink-0" size="xs" variant="ghost" onClick={onOpenCoverage}>
+                Coverage details <AppIcon className="size-3.5" icon={ArrowRight} />
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
     </div>
   );
 }
@@ -507,13 +708,13 @@ function FindingPreview({ finding, onOpen }: { finding: RepoFinding; onOpen: () 
   const tool = finding.matchEvidence?.bundledTool;
   return (
     <Button className="h-auto w-full justify-start rounded-none px-4 py-3 text-left whitespace-normal hover:bg-row-hover-surface focus-visible:ring-inset" onClick={onOpen} type="button" variant="ghost">
-      <Badge variant={severityVariant(finding.severity)}>{finding.severity}</Badge>
+      <Badge className="min-w-20 justify-center" variant={severityVariant(finding.severity)}>{finding.severity}</Badge>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-semibold text-ink">{finding.advisoryId}</span>
         <span className="mt-1 block truncate text-xs text-ink-subtle">{finding.title ?? finding.packageName}</span>
         {tool ? <span className="mt-1 block text-xs text-ink-subtle [overflow-wrap:anywhere]">{bundledToolLabel(tool)}</span> : null}
       </span>
-      <span className="hidden shrink-0 text-xs text-ink-subtle sm:block">{finding.packageName}</span>
+      <span className="hidden max-w-56 shrink-0 truncate text-xs text-ink-subtle sm:block">{finding.packageName}</span>
       <AppIcon className="size-4 shrink-0 text-ink-subtle" icon={ArrowRight} />
     </Button>
   );

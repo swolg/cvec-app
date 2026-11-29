@@ -4174,15 +4174,19 @@ impl Database {
             scope.as_deref(),
             coverage_warnings,
         )?;
-        if let Some(evidence) = output
-            .evidence
-            .as_ref()
-            .filter(|evidence| !evidence.nuget_projects.is_empty())
-        {
+        if let Some(evidence) = output.evidence.as_ref().filter(|evidence| {
+            !evidence.nuget_projects.is_empty() || evidence.nuget_advisories.is_some()
+        }) {
+            let advisories_json = evidence
+                .nuget_advisories
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             transaction.execute(
-                "UPDATE scan_runs SET nuget_projects_json = ?1 WHERE id = ?2 AND repo_id = ?3",
+                "UPDATE scan_runs SET nuget_projects_json = ?1, nuget_advisories_json = ?2 WHERE id = ?3 AND repo_id = ?4",
                 params![
                     serde_json::to_string(&evidence.nuget_projects)?,
+                    advisories_json,
                     run_id,
                     repo_id
                 ],
@@ -5627,6 +5631,7 @@ impl Database {
             ("warnings_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("coverage_warnings_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("nuget_projects_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("nuget_advisories_json", "TEXT"),
             ("scan_scope", "TEXT"),
             ("evidence_complete", "INTEGER NOT NULL DEFAULT 0"),
         ] {
@@ -6606,6 +6611,9 @@ fn repo_finding_from_normalized(
         title: finding.title.clone(),
         source_url: finding.source_url.clone(),
         match_evidence: finding.match_evidence.clone(),
+        project_references: Vec::new(),
+        project_references_truncated: false,
+        affected_ranges: Vec::new(),
         state,
         intel: finding
             .advisory_details
@@ -13309,5 +13317,471 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nuget_review_and_overview_stay_within_payload_budgets() {
+        use super::super::models::{
+            NugetAdvisoryMatch, NugetAdvisoryProjectRef, NugetAdvisoryReport, NugetReferenceStatus,
+            NugetVersionOverlap, ReviewFilters,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::new(temp.path().join("db.sqlite3")).unwrap();
+        db.sync_repositories(&[DiscoveredRepo {
+            name: "fixture".into(),
+            path: temp.path().join("repo"),
+            remote_url: None,
+            remote_host: None,
+            provider: None,
+        }])
+        .unwrap();
+        let repo_id = db.list_active_repositories().unwrap()[0].id;
+        let run_id = db
+            .insert_scan_start(
+                repo_id,
+                &ScannerVersions {
+                    syft: "fixture".into(),
+                    grype: "fixture".into(),
+                },
+            )
+            .unwrap();
+        let projects: Vec<_> = (0..20)
+            .map(|index| NugetAdvisoryProjectRef {
+                project_path: format!("src/Service{index}/Service{index}.csproj"),
+                status: NugetReferenceStatus::Possible,
+                target_framework: None,
+                overlap: Some(NugetVersionOverlap::SomePermitted),
+                requirement: Some("[1.0.0,2.0.0)".into()),
+                requirement_path: Some("Directory.Packages.props".into()),
+                conditional: false,
+                resolved_version: None,
+                resolution_path: None,
+                finding_fingerprint: None,
+                unevaluated_reason: None,
+            })
+            .collect();
+        let advisories = (0..40)
+            .map(|index| NugetAdvisoryMatch {
+                advisory_id: format!("GHSA-fixture-{index}"),
+                package_name: format!("Example.Package{index}"),
+                severity: Severity::High,
+                title: Some("Fixture advisory".into()),
+                source_url: None,
+                affected_ranges: vec!["<1.2.0".into()],
+                fix_versions: vec!["1.2.0".into()],
+                confirmed_project_count: 0,
+                possible_project_count: 20,
+                unevaluated_project_count: 0,
+                projects: projects.clone(),
+                project_references_truncated: false,
+            })
+            .collect();
+        let report = NugetAdvisoryReport {
+            advisory_check_available: true,
+            advisory_check_error: None,
+            total_projects: 20,
+            resolved_projects: 0,
+            declaration_only_projects: 20,
+            checked_declarations: 800,
+            unevaluated_declarations: 0,
+            confirmed_advisory_count: 0,
+            possible_advisory_count: 41,
+            possible_declaration_count: 800,
+            truncated: true,
+            advisories,
+        };
+        db.connect().unwrap().execute(
+            "UPDATE scan_runs SET status='completed', finished_at=started_at, evidence_complete=1, nuget_advisories_json=?1 WHERE id=?2",
+            params![serde_json::to_string(&report).unwrap(), run_id],
+        ).unwrap();
+        let overview = db.repo_overview(repo_id).unwrap();
+        let page = db
+            .list_review_findings(&ReviewQuery {
+                filters: ReviewFilters {
+                    declared_only: Some(true),
+                    repo_ids: vec![repo_id],
+                    ..Default::default()
+                },
+                search: Some("Service19".into()),
+                page_size: Some(100),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(overview.nuget_advisories.as_ref().unwrap().preview.len(), 5);
+        assert_eq!(page.total, 40);
+        assert_eq!(page.omitted_possible_advisories, Some(1));
+        assert!(serde_json::to_vec(&overview).unwrap().len() <= 64 * 1024);
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 160 * 1024);
+        for item in &page.items {
+            assert!(item.finding.project_references.is_empty());
+        }
+        let detail = db
+            .review_finding_detail(repo_id, &page.items[0].finding.fingerprint, run_id)
+            .unwrap();
+        assert_eq!(detail.finding.project_references, projects);
+        assert_eq!(detail.finding.affected_ranges, vec!["<1.2.0"]);
+    }
+
+    #[test]
+    fn persists_nuget_advisories_separately_from_confirmed_counts_and_clears_resolved_matches() {
+        use super::super::companion::{
+            ContextAttachmentKind, ContextAttachmentRequest, ContextPreviewRequest,
+        };
+        use super::super::companion_context::CompanionContextService;
+        use super::super::models::{
+            NugetAdvisoryMatch, NugetAdvisoryProjectRef, NugetAdvisoryReport, NugetDeclaration,
+            NugetDeclarationStatus, NugetProject, NugetReferenceStatus, NugetVersionOverlap,
+        };
+        use super::super::scanner::ScanEvidence;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Database::new(temp.path().join("cvec.db")).expect("database");
+        let repo_dir = temp.path().join("dotnet-repo");
+        std::fs::create_dir(&repo_dir).expect("repo dir");
+        db.sync_repositories(&[DiscoveredRepo {
+            name: "dotnet-repo".into(),
+            path: repo_dir.clone(),
+            remote_url: None,
+            remote_host: None,
+            provider: None,
+        }])
+        .expect("sync repo");
+        let repo = db.list_active_repositories().expect("repos").pop().unwrap();
+        let versions = ScannerVersions {
+            syft: "syft 1.57.1".into(),
+            grype: "grype 0.122.1".into(),
+        };
+
+        let api_finding = NormalizedFinding {
+            fingerprint: "GHSA-example-0001|dotnet|pkg:nuget/Example.Library@1.1.0|1.1.0".into(),
+            advisory_id: "GHSA-example-0001".into(),
+            package_name: "Example.Library".into(),
+            package_version: Some("1.1.0".into()),
+            package_type: Some("dotnet".into()),
+            severity: Severity::High,
+            fix_version: Some("1.2.0".into()),
+            title: Some("Fixture vulnerability".into()),
+            source_url: None,
+            package_url: Some("pkg:nuget/Example.Library@1.1.0".into()),
+            advisory_details: None,
+            match_evidence: None,
+        };
+        let api_pkg = RepoPackage {
+            name: "Example.Library".into(),
+            version: Some("1.1.0".into()),
+            package_type: Some("nuget".into()),
+            package_url: Some("pkg:nuget/Example.Library@1.1.0".into()),
+            highest_severity: Some(Severity::High),
+            finding_count: 1,
+            fix_available: true,
+        };
+        let report_scan1 = NugetAdvisoryReport {
+            advisory_check_available: true,
+            advisory_check_error: None,
+            total_projects: 2,
+            resolved_projects: 1,
+            declaration_only_projects: 1,
+            checked_declarations: 1,
+            unevaluated_declarations: 0,
+            confirmed_advisory_count: 1,
+            possible_advisory_count: 1,
+            possible_declaration_count: 1,
+            truncated: true,
+            advisories: vec![NugetAdvisoryMatch {
+                advisory_id: "GHSA-example-0001".into(),
+                package_name: "Example.Library".into(),
+                severity: Severity::High,
+                title: Some("Fixture vulnerability".into()),
+                source_url: None,
+                affected_ranges: vec!["[1.0.0,1.2.0)".into()],
+                fix_versions: vec!["1.2.0".into()],
+                confirmed_project_count: 1,
+                possible_project_count: 1,
+                unevaluated_project_count: 0,
+                project_references_truncated: true,
+                projects: vec![
+                    NugetAdvisoryProjectRef {
+                        project_path: "src/Api/Api.csproj".into(),
+                        status: NugetReferenceStatus::Confirmed,
+                        overlap: None,
+                        requirement: Some("[1.0.0,2.0.0)".into()),
+                        requirement_path: Some("Directory.Packages.props".into()),
+                        conditional: false,
+                        target_framework: None,
+                        resolved_version: Some("1.1.0".into()),
+                        resolution_path: Some("src/Api/packages.lock.json".into()),
+                        finding_fingerprint: Some(api_finding.fingerprint.clone()),
+                        unevaluated_reason: None,
+                    },
+                    NugetAdvisoryProjectRef {
+                        project_path: "tools/Worker/Worker.csproj".into(),
+                        status: NugetReferenceStatus::Possible,
+                        overlap: Some(NugetVersionOverlap::SomePermitted),
+                        requirement: Some("[1.0.0,2.0.0)".into()),
+                        requirement_path: Some("Directory.Packages.props".into()),
+                        conditional: false,
+                        target_framework: None,
+                        resolved_version: None,
+                        resolution_path: None,
+                        finding_fingerprint: None,
+                        unevaluated_reason: None,
+                    },
+                ],
+            }],
+        };
+        let projects_scan1 = vec![
+            NugetProject {
+                path: "src/Api/Api.csproj".into(),
+                frameworks: vec!["net8.0".into()],
+                declarations: vec![NugetDeclaration {
+                    name: "Example.Library".into(),
+                    requirement: Some("[1.0.0,2.0.0)".into()),
+                    requirement_path: Some("Directory.Packages.props".into()),
+                    conditional: false,
+                    target_framework: None,
+                    resolved_version: Some("1.1.0".into()),
+                    evaluation_status: Some(NugetDeclarationStatus::Resolved),
+                    unevaluated_reason: None,
+                }],
+                resolution_path: Some("src/Api/packages.lock.json".into()),
+            },
+            NugetProject {
+                path: "tools/Worker/Worker.csproj".into(),
+                frameworks: vec!["net8.0".into()],
+                declarations: vec![NugetDeclaration {
+                    name: "Example.Library".into(),
+                    requirement: Some("[1.0.0,2.0.0)".into()),
+                    requirement_path: Some("Directory.Packages.props".into()),
+                    conditional: false,
+                    target_framework: None,
+                    resolved_version: None,
+                    evaluation_status: Some(NugetDeclarationStatus::PossibleMatch),
+                    unevaluated_reason: None,
+                }],
+                resolution_path: None,
+            },
+        ];
+
+        // Scan 1: 1 confirmed finding (API) + 1 possible match (Worker).
+        let run1 = db.insert_scan_start(repo.id, &versions).expect("run1");
+        let output1 = ScanOutput {
+            findings: vec![api_finding.clone()],
+            packages: vec![api_pkg.clone()],
+            remediation_evidence: Vec::new(),
+            evidence: Some(ScanEvidence::for_nuget_test(
+                &repo_dir,
+                vec!["NuGet dependency coverage for tools/Worker/Worker.csproj requires packages.lock.json or a current project.assets.json for this project directory.".into()],
+                projects_scan1,
+                Some(report_scan1.clone()),
+            )),
+        };
+        let changes1 = db
+            .complete_repository_scan(
+                repo.id,
+                run1,
+                &output1,
+                &SourceSnapshot::default(),
+                &[],
+                None,
+            )
+            .expect("complete run1");
+        assert_eq!(changes1.new_findings, 1);
+        assert_eq!(changes1.alerts, 1);
+
+        let overview1 = db.repo_overview(repo.id).expect("overview1");
+        assert_eq!(overview1.summary.open_high, 1);
+        assert_eq!(overview1.overview.open_finding_count, 1);
+        assert_eq!(overview1.overview.affected_count, 1);
+        let summary = overview1.nuget_advisories.as_ref().unwrap();
+        assert_eq!(
+            summary.possible_advisory_count,
+            report_scan1.possible_advisory_count
+        );
+        assert_eq!(
+            summary.preview[0].project_path.as_deref(),
+            Some("tools/Worker/Worker.csproj")
+        );
+        assert_eq!(overview1.nuget_project_count, 2);
+        assert_eq!(db.repo_nuget_projects(repo.id, run1).unwrap().len(), 2);
+
+        // Confirmed Review stays purely confirmed while declared_only projects the possible match.
+        let api_fp = api_finding.fingerprint.clone();
+        let confirmed_page = db
+            .list_review_findings(&ReviewQuery::default())
+            .expect("confirmed review page");
+        assert_eq!(confirmed_page.total, 1);
+        assert_eq!(confirmed_page.items[0].finding.fingerprint, api_fp);
+        let confirmed_detail = db
+            .review_finding_detail(repo.id, &api_fp, run1)
+            .expect("confirmed detail");
+        assert_eq!(confirmed_detail.finding.project_references.len(), 2);
+        assert!(confirmed_detail.finding.project_references_truncated);
+        assert_eq!(
+            confirmed_detail.finding.affected_ranges,
+            vec!["[1.0.0,1.2.0)".to_string()]
+        );
+
+        let declared_query = ReviewQuery {
+            filters: super::super::models::ReviewFilters {
+                declared_only: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let declared_page1 = db
+            .list_review_findings(&declared_query)
+            .expect("declared review page 1");
+        assert_eq!(declared_page1.total, 1);
+        assert_eq!(
+            declared_page1.items[0]
+                .finding
+                .match_evidence
+                .as_ref()
+                .map(|m| m.kind),
+            Some(super::super::models::FindingMatchKind::DeclaredRange)
+        );
+        assert!(declared_page1.items[0]
+            .finding
+            .project_references
+            .is_empty());
+        assert!(declared_page1.items[0].finding.affected_ranges.is_empty());
+        let declared_fp = declared_page1.items[0].finding.fingerprint.clone();
+        let declared_detail = db
+            .review_finding_detail(repo.id, &declared_fp, run1)
+            .expect("declared detail");
+        assert_eq!(declared_detail.finding.project_references.len(), 2);
+        assert!(declared_detail.finding.project_references_truncated);
+
+        // Scan 2: Worker resolves safely to 1.3.0; possible match clears, API stays confirmed.
+        let mut report_scan2 = report_scan1;
+        report_scan2.resolved_projects = 2;
+        report_scan2.declaration_only_projects = 0;
+        report_scan2.checked_declarations = 0;
+        report_scan2.possible_advisory_count = 0;
+        report_scan2.possible_declaration_count = 0;
+        report_scan2.truncated = false;
+        report_scan2.advisories[0].possible_project_count = 0;
+        report_scan2.advisories[0].project_references_truncated = false;
+        report_scan2.advisories[0].projects.truncate(1);
+
+        let run2 = db.insert_scan_start(repo.id, &versions).expect("run2");
+        let output2 = ScanOutput {
+            findings: vec![api_finding],
+            packages: vec![
+                api_pkg,
+                RepoPackage {
+                    name: "Example.Library".into(),
+                    version: Some("1.3.0".into()),
+                    package_type: Some("nuget".into()),
+                    package_url: Some("pkg:nuget/Example.Library@1.3.0".into()),
+                    highest_severity: None,
+                    finding_count: 0,
+                    fix_available: false,
+                },
+            ],
+            remediation_evidence: Vec::new(),
+            evidence: Some(ScanEvidence::for_nuget_test(
+                &repo_dir,
+                Vec::new(),
+                Vec::new(),
+                Some(report_scan2.clone()),
+            )),
+        };
+        let changes2 = db
+            .complete_repository_scan(
+                repo.id,
+                run2,
+                &output2,
+                &SourceSnapshot::default(),
+                &[],
+                None,
+            )
+            .expect("complete run2");
+        assert_eq!(changes2.new_findings, 0);
+        assert_eq!(changes2.resolved_findings, 0);
+
+        let overview2 = db.repo_overview(repo.id).expect("overview2");
+        assert_eq!(overview2.overview.open_finding_count, 1);
+        let summary = overview2.nuget_advisories.as_ref().unwrap();
+        assert_eq!(summary.confirmed_advisory_count, 1);
+        assert!(summary.preview.is_empty());
+        let declared_page2 = db
+            .list_review_findings(&declared_query)
+            .expect("declared review page 2");
+        assert_eq!(declared_page2.total, 0);
+        let confirmed_detail2 = db
+            .review_finding_detail(repo.id, &api_fp, run2)
+            .expect("confirmed detail run2");
+        assert_eq!(confirmed_detail2.finding.project_references.len(), 1);
+        assert!(!confirmed_detail2.finding.project_references_truncated);
+
+        let chat = CompanionContextService::new(db.clone());
+        let prior_attachment = format!("scan:{run1}:{declared_fp}");
+        let latest_attachment = format!("scan:{run2}:{declared_fp}");
+        let attachments = [&prior_attachment, &latest_attachment]
+            .into_iter()
+            .map(|id| ContextAttachmentRequest {
+                id: id.clone(),
+                kind: ContextAttachmentKind::Finding,
+            })
+            .collect();
+        let source_id = format!("finding:{prior_attachment}");
+        let context = chat
+            .preview(&ContextPreviewRequest {
+                repository_id: repo.id,
+                query: "Explain this NuGet declaration".into(),
+                attachments,
+            })
+            .expect("declared context");
+        assert_eq!(context.scan.id, Some(run2));
+        let attachment_available = |id: &str| {
+            context
+                .attachments
+                .iter()
+                .find(|attachment| attachment.id == id)
+                .map(|attachment| attachment.available)
+        };
+        assert_eq!(attachment_available(&prior_attachment), Some(true));
+        assert_eq!(attachment_available(&latest_attachment), Some(false));
+        let evidence = context
+            .untrusted_evidence
+            .iter()
+            .find(|evidence| evidence.source_id == source_id)
+            .expect("declared scan evidence");
+        let payload: serde_json::Value = serde_json::from_str(&evidence.content).unwrap();
+        assert_eq!(payload["declaredRequirement"], "[1.0.0,2.0.0)");
+        assert_eq!(payload["matchEvidence"]["kind"], "declared_range");
+        assert!(payload.get("packageVersion").is_none());
+        assert!(payload["projectReferences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reference| reference["status"] == "possible"
+                && reference["projectPath"] == "tools/Worker/Worker.csproj"));
+        let source = chat
+            .source_detail(repo.id, &source_id)
+            .expect("declared source detail");
+        assert_eq!(source.source.scan_id, Some(run1));
+        assert!(source.source.stale);
+        assert_eq!(source.content.as_deref(), Some(evidence.content.as_str()));
+
+        // Legacy scan rows without nuget_advisories_json or new NugetDeclaration fields remain readable.
+        db.connect()
+            .unwrap()
+            .execute(
+                "UPDATE scan_runs SET nuget_advisories_json = NULL, nuget_projects_json = ?1 WHERE id = ?2",
+                params![
+                    r#"[{"path":"Legacy.csproj","frameworks":["net8.0"],"declarations":[{"name":"Legacy.Lib","requirement":"1.0.0","requirementPath":"Legacy.csproj","conditional":false}],"resolutionPath":null}]"#,
+                    run2
+                ],
+            )
+            .unwrap();
+        let legacy = db.repo_overview(repo.id).expect("legacy overview");
+        assert!(legacy.nuget_advisories.is_none());
+        assert_eq!(legacy.nuget_project_count, 1);
+        let projects = db.repo_nuget_projects(repo.id, run2).unwrap();
+        assert_eq!(projects[0].declarations[0].resolved_version, None);
+        assert_eq!(projects[0].declarations[0].evaluation_status, None);
     }
 }
