@@ -15,24 +15,33 @@ use tokio::process::Command as AsyncCommand;
 use crate::Error;
 
 use super::models::{
-    GrypeDbStatus, NormalizedFinding, NormalizedRemediationEvidence, RemediationEvidenceQuality,
-    RemediationEvidenceSource, RemediationLocationKind, RemediationRelationship, RepoPackage,
-    ScanOutput, ScannerAvailability, ScannerVersions, SourceSnapshot, REMEDIATION_SCHEMA_VERSION,
+    DependencyCoverageReport, DependencyCoverageStatus, GrypeDbStatus, NormalizedFinding,
+    NormalizedRemediationEvidence, RemediationEvidenceQuality, RemediationEvidenceSource,
+    RemediationLocationKind, RemediationRelationship, RepoPackage, ScanOutput, ScannerAvailability,
+    ScannerVersions, SourceSnapshot, REMEDIATION_SCHEMA_VERSION,
 };
 use super::secure_fs::read_regular_text;
 #[cfg(unix)]
 use super::secure_fs::AnchoredRoot;
 
 mod artifact;
+pub(crate) mod build_graph;
+mod bun_graph;
+mod coverage;
+#[cfg(test)]
+mod coverage_tests;
 mod grype_report;
 mod inputs;
 mod npm_coverage;
+mod npm_graph;
 mod nuget_advisories;
 mod nuget_coverage;
 mod nuget_manifest;
 mod nuget_version;
+mod python_graph;
 
 pub(crate) use artifact::scan_artifact;
+pub(crate) use coverage::FindingCoverage;
 
 const TRUSTED_TOOL_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 const SCAN_COMMAND_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -248,6 +257,18 @@ async fn git_output(path: &Path, args: &[&str], max_bytes: usize) -> Option<Vec<
 pub async fn scan_repository_with_progress<F>(
     path: &Path,
     grype_db_cache_dir: Option<&Path>,
+    on_stage: F,
+) -> Result<ScanOutput, Error>
+where
+    F: FnMut(super::models::ScanActivityStage),
+{
+    scan_repository_with_build_graph(path, grype_db_cache_dir, None, on_stage).await
+}
+
+pub(crate) async fn scan_repository_with_build_graph<F>(
+    path: &Path,
+    grype_db_cache_dir: Option<&Path>,
+    build_graph: Option<build_graph::BuildGraph>,
     mut on_stage: F,
 ) -> Result<ScanOutput, Error>
 where
@@ -267,12 +288,22 @@ where
         additional_artifacts,
         nuget_evaluated,
         nuget_truncated,
-    } = inventory_repository(path, &syft, grype_db_cache_dir).await?;
-    if !additional_artifacts.is_empty() {
-        companion =
-            crate::runtime::run(move || augment_native_inventory(companion, additional_artifacts))
-                .await
-                .map_err(Error::Scanner)??;
+        rejected_sources,
+        package_proofs,
+        audit,
+    } = inventory_repository(path, &syft, grype_db_cache_dir, build_graph.map(Arc::new)).await?;
+    if !rejected_sources.is_empty() || !additional_artifacts.is_empty() {
+        if !rejected_sources.is_empty() {
+            // Rebuild the inventory from the same primary locations Grype sees.
+            packages.clear();
+        }
+        companion = Some(
+            crate::runtime::run(move || {
+                prepare_native_inventory(companion, additional_artifacts, &rejected_sources)
+            })
+            .await
+            .map_err(Error::Scanner)??,
+        );
     }
     if let Some(started) = inventory_started {
         eprintln!(
@@ -304,23 +335,34 @@ where
             .as_deref()
             .map(grype_report::SourceInventory::parse)
             .transpose()?;
-        let findings = if let Some(source) = source {
-            let findings =
-                grype_report::parse(&output, Some(grype_report::Verification::Native(&source)))?;
+        let sources = audit.sources();
+        let findings = if let Some(mut source) = source {
+            source.project_proofs = Some(package_proofs);
+            let findings = grype_report::parse_repository(
+                &output,
+                grype_report::Verification::Native(&source),
+                &sources,
+                &mut evidence.finding_coverage,
+            )?;
             source.include_packages(&mut packages);
             findings
         } else {
-            let source = grype_report::SourceInventory::parse_cyclonedx(&cyclonedx)?;
-            let findings = grype_report::parse(
+            let mut source = grype_report::SourceInventory::parse_cyclonedx(&cyclonedx)?;
+            source.project_proofs = Some(package_proofs);
+            let findings = grype_report::parse_repository(
                 &output,
-                Some(grype_report::Verification::CycloneDx {
+                grype_report::Verification::CycloneDx {
                     packages: &packages,
                     source: &source,
-                }),
+                },
+                &sources,
+                &mut evidence.finding_coverage,
             )?;
             evidence.record_coverage_gaps([NATIVE_PACKAGE_EVIDENCE_WARNING.into()]);
             findings
         };
+        evidence.finding_coverage.retain(|_, item| item.assigned());
+        evidence.record_project_coverage(audit);
         if !nuget_evaluated.is_empty() {
             let catalog = nuget_advisories::GrypeLocalAdvisoryCatalog::new(grype_cache.as_deref());
             evidence.nuget_advisories = nuget_advisories::assess_nuget_projects(
@@ -448,6 +490,9 @@ struct ScanInventory {
     additional_artifacts: Vec<Value>,
     nuget_evaluated: Vec<nuget_coverage::EvaluatedNugetProject>,
     nuget_truncated: bool,
+    rejected_sources: BTreeSet<PathBuf>,
+    package_proofs: coverage::PackageProofs,
+    audit: coverage::CoverageAudit,
 }
 
 impl ScanInventory {
@@ -455,39 +500,87 @@ impl ScanInventory {
         cyclonedx: Vec<u8>,
         companion: Option<Vec<u8>>,
         mut evidence: ScanEvidence,
+        build_graph: Option<&build_graph::BuildGraph>,
     ) -> Result<Self, Error> {
-        let (packages, npm_coverage, python_coverage, nuget_coverage, cargo_coverage) =
-            parse_cyclonedx_inventory(&cyclonedx)?;
-        evidence.record_coverage_gaps(npm_coverage.verify(&evidence.inputs)?);
-        evidence.record_coverage_gaps(inputs::verify_cargo_and_python(
+        let CatalogedInventory {
+            packages,
+            mut npm,
+            python,
+            nuget,
+            cargo,
+            lock_sources,
+        } = parse_cyclonedx_inventory(&cyclonedx)?;
+        Arc::make_mut(&mut evidence.inputs)
+            .select_cataloged_locks(&lock_sources, Arc::make_mut(&mut evidence.build_inputs))?;
+        let mut nuget = nuget.resolve(&evidence.inputs, companion.is_some())?;
+        let mut audit = std::mem::take(&mut nuget.coverage);
+        python_graph::verify(&evidence.inputs, &python, &mut audit);
+        bun_graph::verify(&evidence.inputs, &npm.versions, &mut audit);
+        let mut additional_artifacts = npm_graph::verify(
             &evidence.inputs,
-            &cargo_coverage,
-            &python_coverage,
-        )?);
-        let nuget = nuget_coverage.resolve(&evidence.inputs, companion.is_some())?;
-        evidence.record_coverage_gaps(nuget.warnings);
+            &mut npm.versions,
+            &mut audit,
+            companion.is_some(),
+        );
+        evidence.record_coverage_warnings(npm.verify(&evidence.inputs, &mut audit));
+        evidence.record_coverage_warnings(inputs::verify_cargo_and_python(
+            &evidence.inputs,
+            &cargo,
+            &python,
+            &mut audit,
+        ));
+        audit.discover_unverified(&evidence.inputs);
+        audit.discover_lock_sources(&evidence.inputs, lock_sources);
+        audit.remove_rejected_proofs();
+        additional_artifacts.append(&mut nuget.artifacts);
+        if let Some(build_graph) = build_graph {
+            if companion.is_some() {
+                match build_graph.apply(&evidence.inputs, &mut audit, &mut nuget) {
+                    Ok(packages) => additional_artifacts.extend(packages),
+                    Err(error) => evidence.record_coverage_warnings([error.to_string()]),
+                }
+            } else {
+                evidence.record_coverage_gaps([
+                    "The imported build graph requires native scanner evidence.".into(),
+                ]);
+            }
+        }
+        evidence.record_coverage_warnings(nuget.warnings);
+        evidence.record_coverage_warnings(audit.unresolved_warnings().map(str::to_owned));
         evidence.nuget_projects = nuget.projects;
+        let rejected_sources = audit.rejected_sources.clone();
+        let package_proofs = audit.take_package_proofs();
         Ok(Self {
             cyclonedx,
             companion,
             packages,
             evidence,
-            additional_artifacts: nuget.artifacts,
+            additional_artifacts,
             nuget_evaluated: nuget.evaluated_projects,
             nuget_truncated: nuget.report_truncated,
+            rejected_sources,
+            package_proofs,
+            audit,
         })
     }
 }
 
-fn augment_native_inventory(
+fn prepare_native_inventory(
     companion: Option<Vec<u8>>,
     additional_artifacts: Vec<Value>,
-) -> Result<Option<Vec<u8>>, Error> {
+    rejected: &BTreeSet<PathBuf>,
+) -> Result<Vec<u8>, Error> {
     let invalid_inventory = || {
         inputs::incomplete("Could not add verified restore evidence to the native Syft inventory.")
     };
-    let mut report: Value =
-        serde_json::from_slice(companion.as_deref().ok_or_else(invalid_inventory)?)?;
+    let mut report: Value = serde_json::from_slice(companion.as_deref().ok_or_else(|| {
+        inputs::incomplete(
+            "Syft source locations are required to validate the resolved dependency inventory.",
+        )
+    })?)?;
+    if !rejected.is_empty() {
+        coverage::remove_rejected_sources(&mut report, rejected);
+    }
     let artifacts = report
         .get_mut("artifacts")
         .and_then(Value::as_array_mut)
@@ -499,7 +592,7 @@ fn augment_native_inventory(
             "The augmented native inventory exceeds the supported report size.",
         ));
     }
-    Ok(Some(report))
+    Ok(report)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,8 +602,13 @@ pub(crate) struct ScanEvidence {
     pub(crate) coverage_warnings: Vec<String>,
     pub(crate) nuget_projects: Vec<super::models::NugetProject>,
     pub(crate) nuget_advisories: Option<super::models::NugetAdvisoryReport>,
+    pub(crate) project_coverage: Option<DependencyCoverageReport>,
+    pub(crate) finding_coverage: BTreeMap<String, FindingCoverage>,
+    verified_requirements: BTreeMap<String, BTreeSet<String>>,
+    scan_wide_gap: bool,
     tool: PathBuf,
     exclusions: Vec<String>,
+    build_inputs: Arc<BTreeSet<PathBuf>>,
     inputs: std::sync::Arc<inputs::ScanInputs>,
 }
 
@@ -520,14 +618,49 @@ pub(crate) struct ScanScope {
     exclusions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     coverage_gaps: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    project_scopes: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unverified_projects: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    projects_with_build_graph: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    imported_scopes: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ScanScope {
-    pub(crate) fn covers(&self, previous: &str) -> bool {
-        serde_json::from_str::<Self>(previous).is_ok_and(|previous| {
-            self.configuration == previous.configuration
-                && self.exclusions.is_subset(&previous.exclusions)
-                && self.coverage_gaps.is_subset(&previous.coverage_gaps)
+    fn catalog_covers(&self, previous: &Self) -> bool {
+        self.configuration == previous.configuration
+            && self.exclusions.is_subset(&previous.exclusions)
+    }
+
+    pub(crate) fn covers(&self, previous: &Self) -> bool {
+        self.catalog_covers(previous)
+            && self.coverage_gaps.is_empty()
+            && previous.project_scopes.iter().all(|(project, targets)| {
+                self.project_scopes.get(project).is_none_or(|current| {
+                    targets.is_subset(current) && self.covers_imports(previous, project, targets)
+                })
+            })
+    }
+
+    fn covers_imports(
+        &self,
+        previous: &Self,
+        project: &str,
+        legacy_targets: &BTreeSet<String>,
+    ) -> bool {
+        // Older rows knew only which project had an import. Any of its targets may have used it.
+        let required = previous.imported_scopes.get(project).or_else(|| {
+            previous
+                .projects_with_build_graph
+                .contains(project)
+                .then_some(legacy_targets)
+        });
+        required.is_none_or(|required| {
+            self.imported_scopes
+                .get(project)
+                .is_some_and(|current| required.is_subset(current))
         })
     }
 }
@@ -545,13 +678,22 @@ impl ScanEvidence {
                 configuration: "test-config".into(),
                 exclusions: BTreeSet::new(),
                 coverage_gaps: BTreeSet::new(),
+                project_scopes: BTreeMap::new(),
+                unverified_projects: BTreeSet::new(),
+                projects_with_build_graph: BTreeSet::new(),
+                imported_scopes: BTreeMap::new(),
             },
             default_scope: true,
             coverage_warnings: Vec::new(),
             nuget_projects,
             nuget_advisories,
+            project_coverage: None,
+            finding_coverage: BTreeMap::new(),
+            verified_requirements: BTreeMap::new(),
+            scan_wide_gap: false,
             tool: PathBuf::from("syft"),
             exclusions: Vec::new(),
+            build_inputs: Arc::default(),
             inputs: std::sync::Arc::new(
                 inputs::ScanInputs::capture(root, br#"{"files":[]}"#).unwrap(),
             ),
@@ -561,7 +703,13 @@ impl ScanEvidence {
     }
 
     pub(crate) fn record_coverage_gaps(&mut self, gaps: impl IntoIterator<Item = String>) {
-        for gap in gaps {
+        let mut gaps = gaps.into_iter().peekable();
+        self.scan_wide_gap |= gaps.peek().is_some();
+        self.record_coverage_warnings(gaps);
+    }
+
+    pub(crate) fn record_coverage_warnings(&mut self, warnings: impl IntoIterator<Item = String>) {
+        for gap in warnings {
             if self
                 .scope
                 .coverage_gaps
@@ -573,20 +721,146 @@ impl ScanEvidence {
         self.default_scope &= self.scope.coverage_gaps.is_empty();
     }
 
+    pub(crate) fn covers_finding(
+        &self,
+        previous: &ScanScope,
+        coverage: Option<&FindingCoverage>,
+        name: &str,
+    ) -> bool {
+        let Some(coverage) = coverage.filter(|entry| entry.assigned()) else {
+            return self.scope.covers(previous);
+        };
+        !self.scan_wide_gap
+            && self.scope.catalog_covers(previous)
+            && (!coverage.unassigned || self.scope.covers(previous))
+            && coverage.imported_targets.iter().all(|(project, targets)| {
+                self.scope
+                    .imported_scopes
+                    .get(project)
+                    .is_some_and(|verified| targets.is_subset(verified))
+                    || (!self.inputs.includes(Path::new(project))
+                        && !self.scope.project_scopes.contains_key(project))
+            })
+            && coverage.projects.iter().all(|(project, targets)| {
+                let Some(current) = self.scope.project_scopes.get(project) else {
+                    return !self.inputs.includes(Path::new(project));
+                };
+                let complete = !self.scope.unverified_projects.contains(project);
+                if previous.projects_with_build_graph.contains(project) {
+                    let required = targets
+                        .as_ref()
+                        .or_else(|| previous.project_scopes.get(project));
+                    return required.is_some_and(|required| {
+                        self.scope.covers_imports(previous, project, required)
+                    }) && (targets.is_some() || complete);
+                }
+                targets.as_ref().map_or(complete, |targets| {
+                    complete
+                        || targets.iter().all(|target| {
+                            current.contains(target)
+                                || target == "Python\0Requirements"
+                                    && self.verified_requirements.get(project).is_some_and(
+                                        |names| {
+                                            normalize_python_package_name(name)
+                                                .is_some_and(|name| names.contains(&name))
+                                        },
+                                    )
+                        })
+                })
+            })
+    }
+
+    fn record_project_coverage(&mut self, mut audit: coverage::CoverageAudit) {
+        self.scope.project_scopes = audit.verified_scopes();
+        self.scope.imported_scopes = audit.imported_scopes();
+        self.verified_requirements = std::mem::take(&mut audit.verified_requirements);
+        let mut unresolved_targets = 0;
+        let mut unknown_target_lists = 0;
+        for target in audit.unresolved_targets() {
+            self.scope
+                .unverified_projects
+                .insert(target.project_path.clone());
+            let key = if target.status == DependencyCoverageStatus::TargetListUnknown {
+                unknown_target_lists += 1;
+                format!(
+                    "project-target-list\0{}\0{}",
+                    target.ecosystem, target.project_path
+                )
+            } else {
+                unresolved_targets += 1;
+                format!(
+                    "project\0{}\0{}\0{}",
+                    target.ecosystem, target.project_path, target.target
+                )
+            };
+            self.scope
+                .coverage_gaps
+                .insert(super::hashing::sha256_hex(key.as_bytes()));
+        }
+        self.default_scope &= self.scope.coverage_gaps.is_empty();
+        if unresolved_targets > 0 {
+            self.coverage_warnings.push(format!("Dependency resolution could not be verified for {unresolved_targets} dependency scope(s). See the Coverage tab."));
+        }
+        if unknown_target_lists > 0 {
+            self.coverage_warnings.push(format!("The expected build targets are unknown for {unknown_target_lists} project(s). See the Coverage tab."));
+        }
+        self.project_coverage = Some(audit.into_report());
+    }
+
     pub(crate) async fn verify_source(&self, root: &Path) -> Result<(), Error> {
         let (config, current) = tokio::join!(
             active_syft_configuration(&self.tool),
-            scan_source_inputs(root, &self.tool, &self.exclusions),
+            scan_source_inputs(
+                root,
+                &self.tool,
+                &self.exclusions,
+                self.build_inputs.clone()
+            ),
         );
+        let current = current?;
+        let changed = || {
+            inputs::incomplete(
+                "Dependency inputs or Syft settings changed during the scan. Retry the scan.",
+            )
+        };
         let current_scope = config.as_deref().map(syft_scan_scope).transpose()?;
         if !current_scope.is_some_and(|(scope, _)| {
             scope.configuration == self.scope.configuration
                 && scope.exclusions == self.scope.exclusions
-        }) || *self.inputs != current?
+        }) || !self.inputs.same_selected_inputs(&current)
         {
-            return Err(inputs::incomplete(
-                "Dependency inputs or Syft settings changed during the scan. Retry the scan.",
-            ));
+            return Err(changed());
+        }
+        if self.inputs.needs_lock_catalog(&current) {
+            // An ordinary process lock may change freely. If Syft now finds a
+            // package in a previously unused lock, the saved inventory is stale.
+            let catalog = catalog_cyclonedx(
+                root,
+                &self.tool,
+                Some(&self.exclusions),
+                SCAN_COMMAND_TIMEOUT,
+            )
+            .await?;
+            let sources = crate::runtime::run(move || {
+                parse_cyclonedx_inventory(&catalog).map(|inventory| inventory.lock_sources)
+            })
+            .await
+            .map_err(Error::Scanner)??;
+            if sources.keys().any(|path| current.is_uncataloged_lock(path)) {
+                return Err(changed());
+            }
+            let (config_after, after) = tokio::join!(
+                active_syft_configuration(&self.tool),
+                scan_source_inputs(
+                    root,
+                    &self.tool,
+                    &self.exclusions,
+                    self.build_inputs.clone()
+                )
+            );
+            if config_after != config || after? != current {
+                return Err(changed());
+            }
         }
         Ok(())
     }
@@ -617,6 +891,10 @@ fn syft_scan_scope(config: &[u8]) -> Result<(ScanScope, Vec<String>), Error> {
             .map(|pattern| super::hashing::sha256_hex(pattern.as_bytes()))
             .collect(),
         coverage_gaps: BTreeSet::new(),
+        project_scopes: BTreeMap::new(),
+        unverified_projects: BTreeSet::new(),
+        projects_with_build_graph: BTreeSet::new(),
+        imported_scopes: BTreeMap::new(),
     };
     Ok((scope, exclusions))
 }
@@ -625,6 +903,7 @@ async fn scan_source_inputs(
     path: &Path,
     tool: &Path,
     exclusions: &[String],
+    build_inputs: Arc<BTreeSet<PathBuf>>,
 ) -> Result<inputs::ScanInputs, Error> {
     // Query the directory resolver used by Syft itself. Metadata retains the
     // logical path of a symlink, including when its target has another name.
@@ -648,15 +927,18 @@ async fn scan_source_inputs(
         ));
     }
     let root = path.to_path_buf();
-    crate::runtime::run_io(move || inputs::ScanInputs::capture(&root, &report.stdout))
-        .await
-        .map_err(Error::Scanner)?
+    crate::runtime::run_io(move || {
+        inputs::ScanInputs::capture_with_build_inputs(&root, &report.stdout, &build_inputs)
+    })
+    .await
+    .map_err(Error::Scanner)?
 }
 
 async fn inventory_repository(
     path: &Path,
     tool: &Path,
     grype_cache: Option<&Path>,
+    build_graph: Option<Arc<build_graph::BuildGraph>>,
 ) -> Result<ScanInventory, Error> {
     let (config, defaults) = tokio::join!(
         active_syft_configuration(tool),
@@ -671,19 +953,30 @@ async fn inventory_repository(
         .map(syft_scan_scope)
         .transpose()?
         .is_some_and(|(defaults, _)| scope == defaults);
-    let inputs = scan_source_inputs(path, tool, &exclusions).await?;
+    let build_inputs = Arc::new(
+        build_graph
+            .as_deref()
+            .map(build_graph::BuildGraph::input_paths)
+            .unwrap_or_default(),
+    );
+    let inputs = scan_source_inputs(path, tool, &exclusions, build_inputs.clone()).await?;
     let mut evidence = ScanEvidence {
         default_scope,
         scope,
         coverage_warnings: Vec::new(),
         nuget_projects: Vec::new(),
         nuget_advisories: None,
+        project_coverage: None,
+        finding_coverage: BTreeMap::new(),
+        verified_requirements: BTreeMap::new(),
+        scan_wide_gap: false,
         tool: tool.to_path_buf(),
         exclusions,
+        build_inputs,
         inputs: std::sync::Arc::new(inputs),
     };
     if !evidence.exclusions.is_empty() {
-        evidence.record_coverage_gaps([
+        evidence.record_coverage_warnings([
             "The active Syft configuration excludes files from this scan.".into(),
         ]);
     }
@@ -699,9 +992,10 @@ async fn inventory_repository(
         let directory = directory.clone();
         let cached_key = key.clone();
         let evidence = evidence.clone();
+        let build_graph = build_graph.clone();
         let cached = crate::runtime::run_io(move || {
             let (cyclonedx, companion) = super::inventory_cache::read(&directory, &cached_key)?;
-            ScanInventory::parse(cyclonedx, companion, evidence).ok()
+            ScanInventory::parse(cyclonedx, companion, evidence, build_graph.as_deref()).ok()
         })
         .await
         .ok()
@@ -735,7 +1029,8 @@ async fn inventory_repository(
         _ => None,
     };
     crate::runtime::run_io(move || {
-        let inventory = ScanInventory::parse(cyclonedx, companion, evidence)?;
+        let inventory =
+            ScanInventory::parse(cyclonedx, companion, evidence, build_graph.as_deref())?;
         if let (Some((directory, key)), Some(companion)) = (cache_entry, &inventory.companion) {
             let _ =
                 super::inventory_cache::write(&directory, &key, &inventory.cyclonedx, companion);
@@ -782,14 +1077,26 @@ async fn capture_syft_outputs_with_tool(
 
     // Older Syft versions do not understand multi-output destinations. Preserve
     // the established CycloneDX stdout path so optional evidence cannot fail a scan.
-    let mut legacy = syft_scan_command(path, syft_path, exclusions);
-    legacy.args(["-o", "cyclonedx-json"]);
-    let legacy_output =
-        super::process::output(legacy, None, command_timeout, MAX_COMPANION_BYTES as usize).await?;
-    if !legacy_output.status.success() {
-        return Err(command_failed("syft repository scan", legacy_output.status));
+    Ok((
+        catalog_cyclonedx(path, syft_path, exclusions, command_timeout).await?,
+        None,
+    ))
+}
+
+async fn catalog_cyclonedx(
+    path: &Path,
+    tool: &Path,
+    exclusions: Option<&[String]>,
+    timeout: Duration,
+) -> Result<Vec<u8>, Error> {
+    let mut command = syft_scan_command(path, tool, exclusions);
+    command.args(["-o", "cyclonedx-json"]);
+    let output =
+        super::process::output(command, None, timeout, MAX_COMPANION_BYTES as usize).await?;
+    if !output.status.success() {
+        return Err(command_failed("syft repository scan", output.status));
     }
-    Ok((legacy_output.stdout, None))
+    Ok(output.stdout)
 }
 
 fn syft_scan_command(path: &Path, tool: &Path, exclusions: Option<&[String]>) -> AsyncCommand {
@@ -1481,18 +1788,17 @@ fn parse_grype_json(bytes: &[u8]) -> Result<Vec<NormalizedFinding>, Error> {
     grype_report::parse(bytes, None)
 }
 
-fn parse_cyclonedx_inventory(
-    bytes: &[u8],
-) -> Result<
-    (
-        Vec<RepoPackage>,
-        npm_coverage::NpmCoverage,
-        inputs::PythonCoverage,
-        nuget_coverage::NugetCoverage,
-        inputs::CatalogedVersions,
-    ),
-    Error,
-> {
+#[derive(Default)]
+struct CatalogedInventory {
+    packages: Vec<RepoPackage>,
+    npm: npm_coverage::NpmCoverage,
+    python: inputs::PythonCoverage,
+    nuget: nuget_coverage::NugetCoverage,
+    cargo: inputs::CatalogedVersions,
+    lock_sources: BTreeMap<PathBuf, String>,
+}
+
+fn parse_cyclonedx_inventory(bytes: &[u8]) -> Result<CatalogedInventory, Error> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|error| invalid_report("Syft CycloneDX", &error))?;
     let invalid_inventory =
@@ -1522,10 +1828,7 @@ fn parse_cyclonedx_inventory(
     };
 
     let mut packages = BTreeMap::new();
-    let mut npm_coverage = npm_coverage::NpmCoverage::default();
-    let mut python_coverage = inputs::PythonCoverage::default();
-    let mut nuget_coverage = nuget_coverage::NugetCoverage::default();
-    let mut cargo_coverage = inputs::CatalogedVersions::default();
+    let mut inventory = CatalogedInventory::default();
     for component in components {
         let component_type = component
             .get("type")
@@ -1562,14 +1865,32 @@ fn parse_cyclonedx_inventory(
         if !matches!(component_type, "library" | "framework") && package_type.is_none() {
             continue;
         }
-        match (package_type.as_deref(), version.as_deref()) {
-            (Some("npm"), Some(version)) => npm_coverage.record(name, version, component),
-            (Some("pypi" | "python"), Some(version)) => {
-                python_coverage.record(name, version, component)
+        if let Some(kind) = package_type.as_deref() {
+            for property in syft_locations(component) {
+                let Some(path) = property["value"].as_str() else {
+                    continue;
+                };
+                let path = Path::new(path.trim_start_matches('/'));
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(super::project_files::lockfile_name)
+                {
+                    inventory
+                        .lock_sources
+                        .entry(path.to_owned())
+                        .or_insert_with(|| kind.to_owned());
+                }
             }
-            (Some("cargo"), Some(version)) => cargo_coverage.record(name, version, component),
+        }
+        match (package_type.as_deref(), version.as_deref()) {
+            (Some("npm"), Some(version)) => inventory.npm.record(name, version, component),
+            (Some("pypi" | "python"), Some(version)) => {
+                inventory.python.record(name, version, component)
+            }
+            (Some("cargo"), Some(version)) => inventory.cargo.record(name, version, component),
             (Some("nuget" | "dotnet"), Some(version)) => {
-                nuget_coverage.record(name, version, component)
+                inventory.nuget.record(name, version, component)
             }
             _ => {}
         }
@@ -1591,13 +1912,8 @@ fn parse_cyclonedx_inventory(
         });
     }
 
-    Ok((
-        packages.into_values().collect(),
-        npm_coverage,
-        python_coverage,
-        nuget_coverage,
-        cargo_coverage,
-    ))
+    inventory.packages = packages.into_values().collect();
+    Ok(inventory)
 }
 
 fn syft_locations(component: &Value) -> impl Iterator<Item = &Value> {
@@ -1961,7 +2277,7 @@ mod tests {
             br#"{"bomFormat":"CycloneDX","specVersion":"1.7","metadata":{"component":{"name":"empty repo","type":"file"}}}"#,
             br#"{"bomFormat":"CycloneDX","specVersion":"1.7","components":[{"type":"file","name":"/README.md"}]}"#,
         ] {
-            assert!(parse_cyclonedx_inventory(bytes).unwrap().0.is_empty());
+            assert!(parse_cyclonedx_inventory(bytes).unwrap().packages.is_empty());
         }
     }
 
@@ -1996,7 +2312,13 @@ mod tests {
                 br#"{"files":[{"location":{"path":"/apps/frontend/package.json"},"metadata":{"type":"RegularFile"}}]}"#,
             )
             .unwrap();
-            parse_cyclonedx_inventory(&cdx).unwrap().1.verify(&inputs)
+            let mut audit = coverage::CoverageAudit::default();
+            let mut warnings = parse_cyclonedx_inventory(&cdx)
+                .unwrap()
+                .npm
+                .verify(&inputs, &mut audit);
+            warnings.extend(audit.unresolved_warnings().map(str::to_owned));
+            (warnings, audit.into_report())
         };
 
         // An unrelated ecosystem, an app's own package, and a copy installed
@@ -2007,23 +2329,30 @@ mod tests {
             component("lodash", "4.17.20", "/apps/other/package-lock.json"),
             component("@example/actual", "1.2.3", "/pnpm-lock.yaml"),
         ];
-        let cause = review_inventory(unrelated.clone()).unwrap_err().to_string();
+        let cause = &review_inventory(unrelated.clone()).0[0];
         assert!(cause.starts_with("Incomplete npm inventory:"));
         assert!(cause.contains("apps/frontend/package.json"));
         assert!(!cause.contains(root.to_str().unwrap()));
-        assert!(review_inventory(Vec::<Value>::new()).is_err());
+        assert_eq!(review_inventory(Vec::<Value>::new()).1.verified_targets, 0);
 
         for source in [
             "/apps/frontend/package-lock.json",
-            "/node_modules/lodash/package.json",
+            "/apps/frontend/node_modules/lodash/package.json",
         ] {
             let mut incompatible = unrelated.clone();
             incompatible.push(component("lodash", "4.17.21", source));
-            assert!(review_inventory(incompatible).is_err());
+            assert!(!review_inventory(incompatible).0.is_empty());
 
             let mut recovered = unrelated.clone();
             recovered.push(component("lodash", "4.17.20", source));
-            review_inventory(recovered).unwrap();
+            recovered.push(component(
+                "@example/actual",
+                "1.2.3",
+                "/apps/frontend/package-lock.json",
+            ));
+            let (warnings, report) = review_inventory(recovered);
+            assert!(warnings.is_empty());
+            assert_eq!(report.verified_targets, 0);
         }
 
         // npm aliases carry the target's node-semver range. The root lockfile
@@ -2034,11 +2363,15 @@ mod tests {
         )
         .unwrap();
         for (version, accepted) in [("1.2.3", true), ("2.0.0", false), ("3.0.0-rc.1", true)] {
-            let mut evidence = vec![component("@example/actual", version, "/pnpm-lock.yaml")];
-            assert_eq!(review_inventory(evidence.clone()).is_ok(), accepted);
+            let mut evidence = vec![component(
+                "@example/actual",
+                version,
+                "/apps/frontend/pnpm-lock.yaml",
+            )];
+            assert_eq!(review_inventory(evidence.clone()).0.is_empty(), accepted);
             evidence[0].as_object_mut().unwrap().remove("properties");
             evidence[0]["purl"] = serde_json::json!("pkg:npm/%40example/actual");
-            assert_eq!(review_inventory(evidence).is_ok(), accepted);
+            assert!(!review_inventory(evidence).0.is_empty());
         }
 
         fs::write(
@@ -2047,7 +2380,7 @@ mod tests {
         )
         .unwrap();
         let contradictory = vec![component("lodash", "4.17.21", "/package-lock.json")];
-        assert!(review_inventory(contradictory).is_err());
+        assert!(!review_inventory(contradictory).0.is_empty());
 
         for specifier in ["latest", "github:example/library#v4.17.21"] {
             fs::write(
@@ -2055,13 +2388,19 @@ mod tests {
                 serde_json::json!({"dependencies":{"lodash":specifier}}).to_string(),
             )
             .unwrap();
-            assert!(review_inventory(Vec::<Value>::new()).is_err());
-            review_inventory(vec![component("lodash", "4.17.21", "/package-lock.json")]).unwrap();
+            assert!(!review_inventory(Vec::<Value>::new()).0.is_empty());
+            assert!(review_inventory(vec![component(
+                "lodash",
+                "4.17.21",
+                "/apps/frontend/package-lock.json"
+            )])
+            .0
+            .is_empty());
         }
 
         // Removing an actual dependency declaration still permits an empty scan.
         fs::write(app.join("package.json"), r#"{"name":"frontend"}"#).unwrap();
-        review_inventory(Vec::<Value>::new()).unwrap();
+        assert!(review_inventory(Vec::<Value>::new()).1.is_complete());
     }
 
     #[cfg(unix)]
@@ -2102,18 +2441,25 @@ for arg in "$@"; do
 done
 "#,
         );
-        let inventory = inventory_repository(&root, &tool, None).await.unwrap();
+        let inventory = inventory_repository(&root, &tool, None, None)
+            .await
+            .unwrap();
         assert!(inventory.packages.is_empty());
         let arguments = fs::read_to_string(temp.path().join("syft.args")).unwrap();
         assert!(arguments.contains("--exclude\n**/fixtures/**\n"));
         assert!(arguments.contains("--exclude\n./example/package.json\n"));
 
         fs::write(root.join("package.json"), "{").unwrap();
-        let cause = inventory_repository(&root, &tool, None)
+        let inventory = inventory_repository(&root, &tool, None, None)
             .await
-            .err()
             .unwrap();
-        assert!(cause.to_string().contains("dependencies in package.json"));
+        let coverage = inventory.audit.into_report();
+        assert_eq!(coverage.total_targets, 1);
+        assert_eq!(coverage.targets[0].project_path, "package.json");
+        assert_eq!(
+            coverage.targets[0].status,
+            DependencyCoverageStatus::Unverified
+        );
     }
 
     #[cfg(unix)]
@@ -2152,12 +2498,12 @@ done
         )
         .unwrap();
 
-        let repaired = inventory_repository(&root, &tool, Some(&cache_dir))
+        let repaired = inventory_repository(&root, &tool, Some(&cache_dir), None)
             .await
             .unwrap();
         assert_eq!(repaired.packages.len(), 1);
         assert_eq!(repaired.packages[0].name, "example");
-        let reused = inventory_repository(&root, &tool, Some(&cache_dir))
+        let reused = inventory_repository(&root, &tool, Some(&cache_dir), None)
             .await
             .unwrap();
         assert_eq!(reused.packages, repaired.packages);
@@ -2227,7 +2573,9 @@ done
         }
         "#;
 
-        let (packages, ..) = parse_cyclonedx_inventory(payload).expect("cyclonedx JSON parses");
+        let packages = parse_cyclonedx_inventory(payload)
+            .expect("cyclonedx JSON parses")
+            .packages;
         let demo = packages
             .iter()
             .find(|package| package.name == "demo-package")

@@ -341,8 +341,8 @@ impl FixSession {
         let comparable = match (data.baseline_scan_id, output.evidence.as_ref()) {
             (Some(run_id), Some(evidence)) if data.baseline_matched => owner
                 .db
-                .scan_scope_matches(data.repository_id, run_id, evidence)?,
-            _ => false,
+                .comparable_findings(data.repository_id, run_id, evidence)?,
+            _ => None,
         };
         let detected = DetectedFindings::new(&output.findings);
         let contains = |finding: &FixFinding| {
@@ -354,18 +354,27 @@ impl FixSession {
                 finding.package_url.as_deref(),
             )
         };
-        let not_detected = comparable.then(|| {
-            data.baseline_findings
-                .iter()
-                .filter(|finding| !contains(finding))
-                .count()
+        let not_detected = comparable.as_ref().and_then(|covered| {
+            data.baseline_findings.iter().try_fold(0, |count, finding| {
+                if contains(finding) {
+                    Some(count)
+                } else {
+                    covered.contains(&finding.fingerprint).then_some(count + 1)
+                }
+            })
         });
         let target_detected = data
             .baseline_findings
             .iter()
             .find(|finding| Some(&finding.fingerprint) == data.finding_fingerprint.as_ref())
-            .map(contains)
-            .filter(|detected| *detected || comparable);
+            .and_then(|finding| {
+                let detected = contains(finding);
+                (detected
+                    || comparable
+                        .as_ref()
+                        .is_some_and(|covered| covered.contains(&finding.fingerprint)))
+                .then_some(detected)
+            });
         drop(data);
         let scan = FixRescan {
             finding_count: output.findings.len(),

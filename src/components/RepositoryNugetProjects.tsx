@@ -36,7 +36,7 @@ export function nugetDeclarationSummaryText(report: NugetAdvisorySummary): strin
     `${report.resolvedProjects} of ${report.totalProjects} .NET ${plural(report.totalProjects, "project")} resolved`,
   ];
   if (report.declarationOnlyProjects > 0) {
-    parts.push(`${report.declarationOnlyProjects} declarations only`);
+    parts.push(`${report.declarationOnlyProjects} with incomplete resolution`);
   }
   if (report.checkedDeclarations > 0) {
     parts.push(
@@ -103,7 +103,7 @@ export function RepositoryNugetProjects({ repoId, scanRunId }: { repoId: number;
                   {project.declarations.length} {plural(project.declarations.length, "declaration")}
                 </span>
                 <Badge variant={project.resolutionPath ? "outline" : "warning"}>
-                  {project.resolutionPath ? "Resolved inventory" : "Declarations only"}
+                  {project.resolutionPath ? "Resolved inventory" : "Resolution incomplete"}
                 </Badge>
               </span>
             </summary>

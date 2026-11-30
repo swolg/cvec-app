@@ -53,6 +53,10 @@ thiserror = "2.0.18"
 toml = "1.1.2"
 tokio = { version = "1.52.1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 unicode-normalization = "0.1.26"
+pep508_rs = { version = "0.9.2", default-features = false }
+glob = "0.3.3"
+packageurl = { version = "0.7.1", default-features = false }
+jsonc-parser = { version = "0.34.0", default-features = false, features = ["serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.0", features = ["keychain"] }

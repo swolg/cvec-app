@@ -8,13 +8,17 @@ vi.mock("@/lib/api", () => ({
   removeRemoteRepository: vi.fn(),
   listRepositoryAssets: vi.fn(),
   listRepositoryNugetProjects: vi.fn(),
+  getRepositoryProjectCoverage: vi.fn(),
+  importRepositoryBuildGraph: vi.fn(),
+  removeRepositoryBuildGraph: vi.fn(),
   listRepositoryDependencies: vi.fn(),
   listArtifactScans: vi.fn(),
   scanArtifact: vi.fn(),
   getArtifactFindings: vi.fn(),
 }));
 
-import { getArtifactFindings, getRepoOverview, getRepoScanComparison, listArtifactScans, listRepositoryAssets, listRepositoryDependencies, listRepositoryNugetProjects, scanArtifact } from "@/lib/api";
+import { getArtifactFindings, getRepoOverview, getRepoScanComparison, getRepositoryProjectCoverage, importRepositoryBuildGraph, listArtifactScans, listRepositoryAssets, listRepositoryDependencies, listRepositoryNugetProjects, removeRepositoryBuildGraph, scanArtifact } from "@/lib/api";
+import { parseDependencyCoverageReport } from "@/lib/contracts";
 import type { DependencyPage, RepoAsset, RepoFinding, RepoOverview, RepoPackage, RepoScanRun, RepoSummary } from "@/lib/types";
 import { createEvidenceReads, EvidenceReadsContext } from "@/lib/revisionReadCache";
 import { RepositoryDependencies } from "./RepositoryDependencies";
@@ -70,6 +74,8 @@ describe("RepositoryWorkspace", () => {
     vi.stubGlobal("ResizeObserver", TestResizeObserver);
     vi.mocked(getRepoOverview).mockReset();
     vi.mocked(listRepositoryNugetProjects).mockReset().mockResolvedValue([]);
+    vi.mocked(getRepositoryProjectCoverage).mockReset().mockResolvedValue(null);
+    vi.mocked(importRepositoryBuildGraph).mockReset();
     vi.mocked(listRepositoryAssets).mockReset().mockResolvedValue([]);
     vi.mocked(listRepositoryDependencies).mockReset();
   });
@@ -181,7 +187,7 @@ describe("RepositoryWorkspace", () => {
     expect(screen.getByText("src/Example.csproj")).toBeInTheDocument();
     expect(screen.getByText("Example.Lib")).toBeInTheDocument();
     expect(screen.getByText("Directory.Packages.props")).toBeInTheDocument();
-    expect(screen.getByText("Declarations only")).toBeInTheDocument();
+    expect(screen.getByText("Resolution incomplete")).toBeInTheDocument();
     expect(onOpenReview).not.toHaveBeenCalled();
   });
 
@@ -265,10 +271,10 @@ describe("RepositoryWorkspace", () => {
 
     expect(await screen.findByText("1 affected · 1 possible advisory")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "NuGet declaration checks" })).not.toBeInTheDocument();
-    expect(screen.getByText("Confirmed findings and declared advisory checks from the latest scan.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Confirmed (1)" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Inventory findings and declared advisory checks from the latest scan.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Inventory (1)" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Declared (1 possible)" }));
-    expect(screen.getByText("Confirmed findings and declared advisory checks from the latest scan.")).toBeInTheDocument();
+    expect(screen.getByText("Inventory findings and declared advisory checks from the latest scan.")).toBeInTheDocument();
     const possible = screen.getByRole("button", { name: /GHSA-example-0001/ });
     expect(within(possible).getByText("Possible match")).toBeInTheDocument();
     expect(within(possible).getByText("tools/Worker/Worker.csproj")).toBeInTheDocument();
@@ -303,6 +309,59 @@ describe("RepositoryWorkspace", () => {
     expect(coverage.queryByText(/The latest scan recorded complete dependency evidence/)).not.toBeInTheDocument();
   });
 
+  it.each(["missing", "target_list_unknown"] as const)("shows build evidence with a %s coverage gap", async (status) => {
+    const selected = repo(213, "workspace-coverage");
+    const overview = detail(selected);
+    overview.overview.latestCompletedScan = { ...overview.overview.latestCompletedScan!, projectCoverageComplete: false, packageCount: 890 };
+    vi.mocked(getRepoOverview).mockResolvedValue(overview);
+    const unknownTargets = status === "target_list_unknown";
+    vi.mocked(getRepositoryProjectCoverage).mockResolvedValue(parseDependencyCoverageReport({
+      totalTargets: unknownTargets ? 1 : 2, verifiedTargets: 1, projectsWithUnknownTargets: unknownTargets ? 1 : 0,
+      truncated: false,
+      targets: [
+        { projectPath: "apps/api/package.json", ecosystem: "JavaScript", target: "Runtime", status: "verified", sourcePath: "package-lock.json", reason: null, packageCount: 1, packages: [{ name: "example", version: "1.0.0" }] },
+        { projectPath: "worker/build.gradle.kts", ecosystem: "Gradle", target: unknownTargets ? "Build configurations" : "runtimeClasspath", status, sourcePath: null, reason: "Build graph required.", packageCount: 0, packages: [] },
+      ],
+    }));
+    vi.mocked(importRepositoryBuildGraph).mockResolvedValue("a".repeat(40));
+    render(<RepositoryWorkspace isScanning={false} repos={[selected]} selectedRepoId={selected.id} scannerReady schedule="off" onSelectRepo={() => {}} onSnapshot={() => {}} onScanRepo={async () => {}} onError={() => {}} onOpenReview={() => {}} />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Coverage" }));
+
+    const coverage = within(screen.getByRole("region", { name: "Scan coverage" }));
+    expect(coverage.getByText("Coverage incomplete")).toBeInTheDocument();
+    expect(coverage.getByText("packages cataloged in this scan").closest("p")).toHaveTextContent("890 packages cataloged in this scan");
+    const targets = within(await screen.findByRole("region", { name: "Dependency scopes" }));
+    expect(targets.getByText(unknownTargets ? "1 scope verified" : "1 of 2 scopes verified")).toBeInTheDocument();
+    expect(targets.getByText(unknownTargets ? "Target list unknown" : "Resolution missing").closest("details")).toHaveTextContent("worker/build.gradle.kts");
+    expect(targets.getByText("example@1.0.0").closest("details")).toHaveTextContent("apps/api/package.json");
+    expect(getRepositoryProjectCoverage).toHaveBeenCalledWith(selected.id, selected.id * 10);
+    fireEvent.click(screen.getByRole("button", { name: "Import build graph" }));
+    expect(await screen.findByText("Build evidence saved. Run a new scan to apply it.")).toBeInTheDocument();
+    expect(importRepositoryBuildGraph).toHaveBeenCalledWith(selected.id);
+  });
+
+  it("keeps the stored build revision after navigating away from an import or removal", async () => {
+    const selected = repo(284, "build-graph-navigation");
+    let saved: string | undefined;
+    vi.mocked(getRepoOverview).mockImplementation(async () => ({ ...detail(selected), buildGraphRevision: saved }));
+    vi.mocked(importRepositoryBuildGraph).mockImplementation(async () => (saved = "a".repeat(40)));
+    vi.mocked(removeRepositoryBuildGraph).mockImplementation(async () => { saved = undefined; });
+    render(<RepositoryWorkspace isScanning={false} repos={[selected]} selectedRepoId={selected.id} scannerReady schedule="off" onSelectRepo={() => {}} onSnapshot={() => {}} onScanRepo={async () => {}} onError={() => {}} onOpenReview={() => {}} />);
+    const revisitCoverage = () => {
+      fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+      fireEvent.click(screen.getByRole("tab", { name: "Coverage" }));
+    };
+    fireEvent.click(await screen.findByRole("tab", { name: "Coverage" }));
+    fireEvent.click(screen.getByRole("button", { name: "Import build graph" }));
+    expect(await screen.findByText("a".repeat(12))).toBeInTheDocument();
+    revisitCoverage();
+    fireEvent.click(screen.getByRole("button", { name: "Remove import" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Remove import" })).not.toBeInTheDocument());
+    revisitCoverage();
+    expect(screen.queryByText("a".repeat(12))).not.toBeInTheDocument();
+    expect(getRepoOverview).toHaveBeenCalledTimes(3);
+  });
+
   it("shows checked NuGet declarations in the single Overview findings card even with zero confirmed findings", async () => {
     const selected = { ...repo(213, "dotnet-decl-only", "github"), openHigh: 0, newHigh: 0, status: "clean" as const };
     const overview = detail(selected);
@@ -333,7 +392,7 @@ describe("RepositoryWorkspace", () => {
     vi.mocked(getRepoOverview).mockResolvedValue(overview);
     render(<RepositoryWorkspace isScanning={false} repos={[selected]} selectedRepoId={selected.id} scannerReady schedule="off" onSelectRepo={() => {}} onSnapshot={() => {}} onScanRepo={async () => {}} onError={() => {}} onOpenReview={() => {}} />);
 
-    expect(await screen.findByText(/0 of 1 \.NET project resolved · 1 declarations only · 2 direct declarations checked locally · 1 could not be evaluated/)).toBeInTheDocument();
+    expect(await screen.findByText(/0 of 1 \.NET project resolved · 1 with incomplete resolution · 2 direct declarations checked locally · 1 could not be evaluated/)).toBeInTheDocument();
     expect(screen.getByText("No open findings in the scanned inventory.")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "NuGet declaration checks" })).not.toBeInTheDocument();
   });

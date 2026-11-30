@@ -4,6 +4,7 @@ import type {
   AppSnapshot,
   ArtifactFindings,
   ArtifactScan,
+  DependencyCoverageReport,
   NugetProject,
   ArtifactScanKind,
   ExternalIntelDetail,
@@ -30,7 +31,7 @@ import type {
   FindingRemediationProjection,
 } from "./types";
 import { parseDependencyPage, parseReviewFinding, parseFindingRemediation, parseLocalEntityResults, parseRepoAssets, parseRepoOverview, parseRepoScanComparison, parseRepositoryNugetProjects, parseReviewPage } from "./contracts";
-import { parseArtifactFindings, parseArtifactScan } from "./contracts";
+import { parseArtifactFindings, parseArtifactScan, parseDependencyCoverageReport } from "./contracts";
 
 export async function bootstrap(): Promise<AppSnapshot> {
   return invoke<AppSnapshot>("bootstrap");
@@ -84,6 +85,18 @@ export async function listRepositoryAssets(repoId: number): Promise<RepoAsset[]>
 
 export async function listRepositoryNugetProjects(repoId: number, scanRunId: number): Promise<NugetProject[]> {
   return parseRepositoryNugetProjects(await invoke<unknown>("list_repository_nuget_projects", { repoId, scanRunId }));
+}
+
+export async function getRepositoryProjectCoverage(repoId: number, scanRunId: number): Promise<DependencyCoverageReport | null> {
+  return parseDependencyCoverageReport(await invoke<unknown>("get_repository_project_coverage", { repoId, scanRunId }));
+}
+
+export function importRepositoryBuildGraph(repoId: number): Promise<string | null> {
+  return invoke<string | null>("import_repository_build_graph", { repoId });
+}
+
+export function removeRepositoryBuildGraph(repoId: number): Promise<void> {
+  return invoke<void>("remove_repository_build_graph", { repoId });
 }
 
 export async function listArtifactScans(repoId: number): Promise<ArtifactScan[]> {

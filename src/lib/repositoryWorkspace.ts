@@ -130,7 +130,7 @@ export function summarizeCoverageWarnings(
 }
 
 export function hasCompleteScanCoverage(scan: RepoScanRun): boolean {
-  return scan.evidenceComplete === true && !scan.coverageWarnings?.length;
+  return scan.evidenceComplete === true && scan.projectCoverageComplete === true && !scan.coverageWarnings?.length;
 }
 
 export function deriveRepositoryMonitoring(

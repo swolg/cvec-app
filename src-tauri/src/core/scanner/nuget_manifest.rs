@@ -23,6 +23,13 @@ pub(super) struct SharedManifests {
 type ScopedManifest = (PathBuf, Option<MsbuildFile>);
 type ProjectManifests<'a> = [Option<(&'a Path, &'a MsbuildFile)>; 4];
 
+#[derive(Default)]
+pub(super) struct RestoreIntent {
+    pub(super) frameworks: Vec<String>,
+    pub(super) runtimes: BTreeMap<String, Option<BTreeSet<String>>>,
+    pub(super) direct_references_known: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CentralVersion<'a> {
     requirement: Option<&'a str>,
@@ -37,6 +44,18 @@ struct MsbuildFile {
     items: Vec<ItemGroup>,
     #[serde(default, rename = "PropertyGroup")]
     properties: Vec<PropertyGroup>,
+    #[serde(default, rename = "Import")]
+    imports: Vec<serde::de::IgnoredAny>,
+    #[serde(default, rename = "ImportGroup")]
+    import_groups: Vec<serde::de::IgnoredAny>,
+    #[serde(default, rename = "Choose")]
+    choices: Vec<serde::de::IgnoredAny>,
+    #[serde(default, rename = "Target")]
+    targets: Vec<serde::de::IgnoredAny>,
+    #[serde(default, rename = "Sdk")]
+    sdk_imports: Vec<serde::de::IgnoredAny>,
+    #[serde(rename = "@Sdk")]
+    sdk: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +76,10 @@ struct PropertyGroup {
     framework: Vec<ConditionalValue>,
     #[serde(default, rename = "TargetFrameworks")]
     frameworks: Vec<ConditionalValue>,
+    #[serde(default, rename = "RuntimeIdentifier")]
+    runtime: Vec<ConditionalValue>,
+    #[serde(default, rename = "RuntimeIdentifiers")]
+    runtimes: Vec<ConditionalValue>,
     #[serde(default, rename = "TargetFrameworkVersion")]
     framework_version: Vec<String>,
     #[serde(default, rename = "ManagePackageVersionsCentrally")]
@@ -320,7 +343,7 @@ impl SharedManifests {
         &self,
         inputs: &ScanInputs,
         path: &Path,
-    ) -> Result<(NugetProject, Vec<String>), Error> {
+    ) -> Result<(NugetProject, RestoreIntent), Error> {
         let project: MsbuildFile = read_xml(inputs, path, "Project", MAX_SUPPORTED_MANIFEST_BYTES)?;
         let directory = path.parent().unwrap_or_else(|| Path::new(""));
         let build_props = closest_manifest(directory, &self.build_props)
@@ -343,6 +366,45 @@ impl SharedManifests {
         });
         let manifests = [build_props, central, Some((path, &project)), build_targets];
         let declared_frameworks = literal_project_frameworks(manifests).unwrap_or_default();
+        let static_inputs = manifests.into_iter().flatten().all(|(_, manifest)| {
+            manifest.imports.is_empty()
+                && manifest.import_groups.is_empty()
+                && manifest.choices.is_empty()
+                && manifest.targets.is_empty()
+                && manifest.sdk_imports.is_empty()
+                && manifest.sdk.as_deref().is_none_or(|sdk| {
+                    matches!(
+                        sdk,
+                        "Microsoft.NET.Sdk" | "Microsoft.NET.Sdk.Web" | "Microsoft.NET.Sdk.Worker"
+                    )
+                })
+                && manifest
+                    .items
+                    .iter()
+                    .flat_map(|group| &group.references)
+                    .all(|item| item.include.as_deref().is_none_or(literal_selector))
+        });
+        let declarations = project_declarations(manifests, &declared_frameworks);
+        // Other SDKs and legacy targets may add direct package references at restore time.
+        let direct_references_known = static_inputs
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("csproj")
+                        || extension.eq_ignore_ascii_case("vbproj")
+                })
+            && !declared_frameworks.is_empty()
+            && declared_frameworks.iter().all(|framework| {
+                framework
+                    .strip_prefix("net")
+                    .and_then(|value| value.split_once('.'))
+                    .and_then(|(major, _)| major.parse::<u32>().ok())
+                    .is_some_and(|major| major >= 5)
+            })
+            && declarations.iter().all(|declaration| {
+                !declaration.conditional || declaration.target_framework.is_some()
+            });
         let frameworks = project
             .frameworks()
             .chain(
@@ -356,12 +418,68 @@ impl SharedManifests {
             NugetProject {
                 path: path.display().to_string(),
                 frameworks: frameworks.into_iter().take(MAX_TARGET_FRAMEWORKS).collect(),
-                declarations: project_declarations(manifests, &declared_frameworks),
+                declarations,
                 resolution_path: None,
             },
-            declared_frameworks.into_iter().map(str::to_owned).collect(),
+            RestoreIntent {
+                runtimes: declared_frameworks
+                    .iter()
+                    .map(|&framework| {
+                        (
+                            framework.to_owned(),
+                            static_inputs
+                                .then(|| runtime_identifiers(manifests, framework))
+                                .flatten(),
+                        )
+                    })
+                    .collect(),
+                frameworks: declared_frameworks.into_iter().map(str::to_owned).collect(),
+                direct_references_known,
+            },
         ))
     }
+}
+
+fn runtime_identifiers(
+    manifests: ProjectManifests<'_>,
+    framework: &str,
+) -> Option<BTreeSet<String>> {
+    let mut single = Some("");
+    let mut multiple = Some("");
+    for (_, manifest) in manifests.into_iter().flatten() {
+        for group in &manifest.properties {
+            for (values, current) in [
+                (&group.runtime, &mut single),
+                (&group.runtimes, &mut multiple),
+            ] {
+                for value in values {
+                    let mut conditions = group
+                        .condition
+                        .iter()
+                        .chain(&value.condition)
+                        .map(|condition| matches_target(condition, Some(framework)));
+                    if conditions.clone().any(|matched| matched == Some(false)) {
+                        continue;
+                    }
+                    *current = conditions
+                        .all(|matched| matched == Some(true))
+                        .then(|| value.value.as_deref().unwrap_or_default().trim());
+                }
+            }
+        }
+    }
+    let runtimes = single?
+        .split(';')
+        .chain(multiple?.split(';'))
+        .map(str::trim);
+    let mut declared = BTreeSet::new();
+    for runtime in runtimes.filter(|value| !value.is_empty()) {
+        if !is_literal_framework(runtime) || declared.len() >= MAX_TARGET_FRAMEWORKS {
+            return None;
+        }
+        declared.insert(runtime.to_ascii_lowercase());
+    }
+    Some(declared)
 }
 
 fn literal_project_frameworks(manifests: ProjectManifests<'_>) -> Option<Vec<&str>> {

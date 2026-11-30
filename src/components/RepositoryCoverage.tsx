@@ -1,6 +1,7 @@
 import { ArrowRight, CheckCircle, ShieldWarning, Warning } from "@phosphor-icons/react";
 
 import { RepositoryNugetProjects } from "./RepositoryNugetProjects";
+import { RepositoryBuildGraphImport, RepositoryBuildTargets } from "./RepositoryBuildTargets";
 import { AppIcon } from "@/components/ui/app-icon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,18 +17,24 @@ export function RepositoryCoverage({
   detail,
   lastSuccessfulScan,
   onOpenDeclaredReview,
+  onRefreshOverview,
 }: {
   detail: RepoOverview;
   lastSuccessfulScan: RepoScanRun | null;
   onOpenDeclaredReview: () => void;
+  onRefreshOverview: () => void;
 }) {
+  const graphImport = <RepositoryBuildGraphImport key={detail.summary.id} repoId={detail.summary.id} savedRevision={detail.buildGraphRevision} onChange={onRefreshOverview} />;
   if (!lastSuccessfulScan) {
     return (
-      <EmptyState
-        icon={ShieldWarning}
-        title="No completed scan yet"
-        description="Run a repository scan to inspect package coverage and project manifests."
-      />
+      <div className="rounded-lg border border-hairline bg-surface-1">
+        <EmptyState
+          icon={ShieldWarning}
+          title="No completed scan yet"
+          description="Run a repository scan to inspect package coverage and project manifests."
+        />
+        {graphImport}
+      </div>
     );
   }
 
@@ -58,10 +65,19 @@ export function RepositoryCoverage({
           </Badge>
         </div>
 
+        {lastSuccessfulScan.packageCount != null ? (
+          <p className="border-b border-hairline px-4 py-2.5 text-xs text-ink-subtle">
+            <span className="font-medium text-ink">{lastSuccessfulScan.packageCount.toLocaleString()}</span>{" "}
+            {plural(lastSuccessfulScan.packageCount, "package")} cataloged in this scan
+          </p>
+        ) : null}
+
         {lastSuccessfulScan.evidenceComplete !== true ? (
           <p className="px-4 py-4 text-sm text-ink-subtle">
-            The stored scan evidence is incomplete. Run a new scan to verify dependency coverage.
+            The stored scan evidence is incomplete. Run a new scan to verify dependency scopes.
           </p>
+        ) : lastSuccessfulScan.projectCoverageComplete === undefined ? (
+          <p className="px-4 py-4 text-sm text-ink-subtle">Run a new scan to verify the dependency scopes for this repository.</p>
         ) : null}
 
         {coverage.groups.length > 0 ? (
@@ -90,7 +106,12 @@ export function RepositoryCoverage({
             The latest scan recorded complete dependency evidence.
           </p>
         ) : null}
+        {graphImport}
       </section>
+
+      {lastSuccessfulScan.projectCoverageComplete !== undefined ? (
+        <RepositoryBuildTargets key={`${detail.summary.id}:${lastSuccessfulScan.id}`} repoId={detail.summary.id} scanRunId={lastSuccessfulScan.id} />
+      ) : null}
 
       {advisories ? (
         <section
@@ -123,7 +144,7 @@ export function RepositoryCoverage({
                   {advisories.resolvedProjects} of {advisories.totalProjects}
                 </p>
                 <p className="mt-0.5 text-xs text-ink-subtle">
-                  {advisories.declarationOnlyProjects} declarations only
+                  {advisories.declarationOnlyProjects} with incomplete resolution
                 </p>
               </div>
               <div className="rounded-md border border-hairline bg-surface-2 px-3 py-2.5">

@@ -220,10 +220,37 @@ export interface RepoScanRun {
   warnings?: string[];
   coverageWarnings?: string[];
   evidenceComplete?: boolean;
+  projectCoverageComplete?: boolean;
   openMedium?: number;
   openHigh?: number;
   openCritical?: number;
   openOther?: number;
+}
+
+export type DependencyCoverageStatus = "verified" | "missing" | "conflicting" | "unverified" | "target_list_unknown";
+
+export interface CoveredPackage {
+  name: string;
+  version: string;
+}
+
+export interface DependencyTargetCoverage {
+  projectPath: string;
+  ecosystem: string;
+  target: string;
+  status: DependencyCoverageStatus;
+  sourcePath: string | null;
+  reason: string | null;
+  packageCount: number;
+  packages: CoveredPackage[];
+}
+
+export interface DependencyCoverageReport {
+  totalTargets: number;
+  verifiedTargets: number;
+  projectsWithUnknownTargets: number;
+  truncated: boolean;
+  targets: DependencyTargetCoverage[];
 }
 
 export interface RepoScanComparison {
@@ -309,6 +336,7 @@ export interface RepoAsset {
 }
 
 export interface RepoOverview {
+  buildGraphRevision?: string;
   overview: RepoOverviewMetadata;
   summary: RepoSummary;
   latestScan: RepoScanRun | null;

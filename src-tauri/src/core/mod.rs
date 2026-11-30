@@ -18,6 +18,7 @@ pub(crate) mod hashing;
 pub mod models;
 pub mod opencode_host;
 pub(crate) mod opencode_runtime;
+mod project_files;
 pub mod provider_connections;
 pub mod provider_secrets;
 pub mod repo_discovery;

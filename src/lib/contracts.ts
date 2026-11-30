@@ -3,6 +3,7 @@ import { isSeverity } from "./types";
 import type {
   ArtifactFindings,
   ArtifactScan,
+  DependencyCoverageReport,
   NugetProject,
   CompanionAccountStatus,
   CompanionCachedThreadSnapshot,
@@ -224,10 +225,37 @@ export function parseRepoOverview(value: unknown): RepoOverview {
   }
   for (const scan of detail.scanHistory) parseRepoScan(scan);
   if (detail.nugetProjectCount !== undefined && !isNonNegativeInteger(detail.nugetProjectCount)) throw new Error("Malformed .NET project count");
+  if (detail.buildGraphRevision !== undefined && typeof detail.buildGraphRevision !== "string") throw new Error("Malformed build graph revision");
   if (detail.nugetAdvisories !== undefined && detail.nugetAdvisories !== null) {
     validateNugetAdvisorySummary(detail.nugetAdvisories);
   }
   return value as RepoOverview;
+}
+
+export function parseDependencyCoverageReport(value: unknown): DependencyCoverageReport | null {
+  if (value === null) return null;
+  const report = object(value, "Dependency coverage report");
+  if (!isNonNegativeInteger(report.totalTargets) || !isNonNegativeInteger(report.verifiedTargets) ||
+      !isNonNegativeInteger(report.projectsWithUnknownTargets) || report.verifiedTargets > report.totalTargets ||
+      typeof report.truncated !== "boolean" || !Array.isArray(report.targets) ||
+      report.targets.length > report.totalTargets + report.projectsWithUnknownTargets) {
+    throw new Error("Malformed dependency coverage report");
+  }
+  for (const item of report.targets) {
+    const target = object(item, "Dependency build target");
+    if (typeof target.projectPath !== "string" || typeof target.ecosystem !== "string" || typeof target.target !== "string" ||
+        typeof target.status !== "string" || !["verified", "missing", "conflicting", "unverified", "target_list_unknown"].includes(target.status) ||
+        !isNonNegativeInteger(target.packageCount) || !Array.isArray(target.packages) || target.packages.length > (target.packageCount as number)) {
+      throw new Error("Malformed dependency build target");
+    }
+    stringOrNull(target.sourcePath, "Dependency evidence source");
+    stringOrNull(target.reason, "Dependency evidence status");
+    for (const item of target.packages) {
+      const pkg = object(item, "Covered dependency");
+      if (typeof pkg.name !== "string" || typeof pkg.version !== "string") throw new Error("Malformed covered dependency");
+    }
+  }
+  return value as DependencyCoverageReport;
 }
 
 export function parseRepositoryNugetProjects(value: unknown): NugetProject[] {
@@ -375,6 +403,7 @@ function parseRepoScan(value: unknown): void {
     if (scan[key] !== undefined && !isNonNegativeInteger(scan[key])) throw new Error("Malformed Repository scan payload");
   }
   if (scan.evidenceComplete !== undefined && typeof scan.evidenceComplete !== "boolean") throw new Error("Malformed Repository scan payload");
+  if (scan.projectCoverageComplete !== undefined && typeof scan.projectCoverageComplete !== "boolean") throw new Error("Malformed project coverage status");
   if (scan.warnings !== undefined && (!Array.isArray(scan.warnings) || !scan.warnings.every((warning) => typeof warning === "string"))) {
     throw new Error("Malformed Repository scan payload");
   }
