@@ -339,6 +339,6 @@ fn latest_packages(connection: &Connection) -> rusqlite::Result<Statement<'_>> {
          UNION ALL
          SELECT r.id, r.name, v.package_name, v.package_version, v.package_type, v.package_url
          FROM active_runs r CROSS JOIN vulnerabilities v
-         WHERE v.repo_id = r.id AND v.scan_run_id = r.scan_id"
+         WHERE v.repo_id = r.id AND v.scan_run_id = r.scan_id AND v.observed_in_scan = 1"
     ))
 }

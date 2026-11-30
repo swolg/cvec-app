@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::coverage::{CoverageSources, FindingCoverage};
 use super::npm_coverage::resolution_root;
 use super::{
     invalid_report, non_empty, package_identity, package_type_from_purl, syft_locations,
@@ -107,6 +108,12 @@ struct NativePackage {
 #[derive(Deserialize)]
 struct Location {
     path: String,
+    annotations: Option<LocationAnnotations>,
+}
+
+#[derive(Deserialize)]
+struct LocationAnnotations {
+    evidence: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +124,7 @@ struct NativeSbom {
 pub(super) struct SourceInventory {
     packages: BTreeMap<String, NativePackage>,
     javascript_locks: BTreeMap<PathBuf, BTreeSet<String>>,
+    pub(super) project_proofs: Option<super::coverage::PackageProofs>,
 }
 
 pub(super) enum Verification<'a> {
@@ -154,8 +162,11 @@ impl SourceInventory {
             let id = package.artifact.id.as_ref().filter(|id| !id.is_empty());
             let id = id
                 .ok_or_else(|| Error::Scanner("Syft package is missing its artifact ID.".into()))?;
-            if package.found_by == "javascript-lock-cataloger" {
-                for root in package.relative_paths().filter_map(resolution_root) {
+            if matches!(
+                package.found_by.as_str(),
+                "javascript-lock-cataloger" | "cvec-npm-shrinkwrap"
+            ) {
+                for root in package.primary_paths().filter_map(resolution_root) {
                     javascript_locks
                         .entry(root)
                         .or_default()
@@ -171,6 +182,7 @@ impl SourceInventory {
         Ok(Self {
             packages,
             javascript_locks,
+            project_proofs: None,
         })
     }
 
@@ -190,7 +202,10 @@ impl SourceInventory {
 
     fn is_local_javascript_installation(&self, package: &NativePackage) -> bool {
         if package.artifact.package_type.as_deref() != Some("npm")
-            || package.found_by == "javascript-lock-cataloger"
+            || matches!(
+                package.found_by.as_str(),
+                "javascript-lock-cataloger" | "cvec-npm-shrinkwrap"
+            )
         {
             return false;
         }
@@ -208,6 +223,51 @@ impl SourceInventory {
                 .find_map(|ancestor| self.javascript_locks.get(ancestor))
                 .is_some_and(|packages| packages.contains(&identity))
         })
+    }
+
+    fn resolution_requires_review(&self, package: &NativePackage) -> bool {
+        let Some(proofs) = &self.project_proofs else {
+            return false;
+        };
+        if package.found_by == "cvec-build-graph" {
+            return false;
+        }
+        if !package.locations.is_empty() && package.primary_locations().next().is_none() {
+            return true;
+        }
+        let managed = package.primary_paths().any(|path| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            super::npm_coverage::resolution_root(path).is_some()
+                || crate::core::project_files::ProjectFiles::for_name(name).is_some()
+                || crate::core::project_files::lockfile_name(name)
+                || matches!(
+                    name,
+                    "Cargo.lock"
+                        | "packages.lock.json"
+                        | "packages.config"
+                        | "project.assets.json"
+                        | "pyproject.toml"
+                        | "poetry.lock"
+                        | "uv.lock"
+                        | "pdm.lock"
+                        | "pylock.toml"
+                )
+                || (name.starts_with("requirements") && name.ends_with(".txt"))
+                || (name.starts_with("packages.") && name.ends_with(".lock.json"))
+        });
+        managed
+            && !package.primary_paths().any(|path| {
+                proofs.get(path).is_some_and(|pins| {
+                    pins.iter().any(|pin| {
+                        package.artifact.version.as_deref() == Some(pin.version.as_str())
+                            && (pin.name == package.artifact.name
+                                || matches!(
+                                    package.artifact.package_type.as_deref(),
+                                    Some("dotnet" | "python")
+                                ) && pin.name.eq_ignore_ascii_case(&package.artifact.name))
+                    })
+                })
+            })
     }
 
     pub(super) fn include_packages(&self, packages: &mut Vec<RepoPackage>) {
@@ -272,6 +332,7 @@ impl NativePackage {
                 .filter_map(|entry| entry.get("value")?.as_str())
                 .map(|path| Location {
                     path: path.to_owned(),
+                    annotations: None,
                 })
                 .collect(),
         })
@@ -290,6 +351,44 @@ impl NativePackage {
         self.locations
             .iter()
             .filter_map(|location| relative_path(&location.path))
+    }
+
+    fn primary_locations(&self) -> impl Iterator<Item = &Location> {
+        self.locations.iter().filter(|location| {
+            location
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.evidence.as_deref())
+                != Some("supporting")
+        })
+    }
+
+    fn primary_paths(&self) -> impl Iterator<Item = &str> {
+        self.primary_locations()
+            .filter_map(|location| relative_path(&location.path))
+    }
+
+    fn record_coverage(
+        &self,
+        finding: &NormalizedFinding,
+        sources: &CoverageSources<'_>,
+        coverage: &mut FindingCoverage,
+    ) {
+        if self.found_by == "cvec-build-graph" {
+            sources.record_import(coverage, self.artifact.id.as_deref());
+            return;
+        }
+        let mut locations = self.primary_locations().peekable();
+        if locations.peek().is_none() {
+            coverage.unassigned = true;
+        }
+        for location in locations {
+            if let Some(path) = relative_path(&location.path) {
+                sources.record(coverage, finding, path);
+            } else {
+                coverage.unassigned = true;
+            }
+        }
     }
 
     fn has_repository_go_manifest(&self) -> bool {
@@ -338,10 +437,10 @@ fn verify_cyclonedx_artifact(artifact: &Artifact, packages: &[RepoPackage]) -> R
 }
 
 impl GrypeMatch {
-    fn into_finding(
+    fn into_finding<'a>(
         self,
-        verification: Option<&Verification<'_>>,
-    ) -> Result<NormalizedFinding, Error> {
+        verification: Option<&Verification<'a>>,
+    ) -> Result<(NormalizedFinding, Option<&'a NativePackage>), Error> {
         let Self {
             vulnerability,
             artifact,
@@ -391,6 +490,19 @@ impl GrypeMatch {
         if uses_cyclonedx && evidence.relative_path.is_none() && !evidence.requires_review() {
             evidence.kind = FindingMatchKind::Unverified;
         }
+        let source = match verification {
+            Some(Verification::Native(source) | Verification::CycloneDx { source, .. }) => {
+                Some(*source)
+            }
+            _ => None,
+        };
+        if !evidence.requires_review()
+            && source
+                .zip(package)
+                .is_some_and(|(source, package)| source.resolution_requires_review(package))
+        {
+            evidence.kind = FindingMatchKind::Unverified;
+        }
         let mut fix_version = reported_fix(vulnerability.fix, &match_details);
         if evidence.bundled_tool.is_some() {
             evidence.normalize_bundled_go_fix(&mut fix_version);
@@ -400,7 +512,7 @@ impl GrypeMatch {
         let version = artifact.version.and_then(non_empty);
         let package_type = artifact.package_type.and_then(non_empty);
         let purl = artifact.purl.and_then(non_empty);
-        Ok(NormalizedFinding {
+        let finding = NormalizedFinding {
             fingerprint: build_fingerprint(
                 &advisory_id,
                 package_type.as_deref(),
@@ -419,7 +531,8 @@ impl GrypeMatch {
             package_url: purl,
             advisory_details: None,
             match_evidence: Some(evidence),
-        })
+        };
+        Ok((finding, package))
     }
 }
 
@@ -431,7 +544,12 @@ fn match_evidence(
     go_origin_unverified: bool,
 ) -> FindingMatchEvidence {
     use FindingMatchKind::*;
-    let mut path = source.and_then(|source| source.relative_paths().next());
+    let mut path = source.and_then(|source| {
+        source
+            .primary_paths()
+            .next()
+            .or_else(|| source.relative_paths().next())
+    });
     let mut bundled_tool = None;
     if let Some(source) = source.filter(|_| artifact.is_go_module()) {
         if let Some(standalone) = source
@@ -528,11 +646,36 @@ pub(super) fn parse(
     bytes: &[u8],
     verification: Option<Verification<'_>>,
 ) -> Result<Vec<NormalizedFinding>, Error> {
+    parse_observations(bytes, verification, |_, _| {})
+}
+
+pub(super) fn parse_repository(
+    bytes: &[u8],
+    verification: Verification<'_>,
+    sources: &CoverageSources<'_>,
+    coverage: &mut BTreeMap<String, FindingCoverage>,
+) -> Result<Vec<NormalizedFinding>, Error> {
+    parse_observations(bytes, Some(verification), |finding, package| {
+        let coverage = coverage.entry(finding.fingerprint.clone()).or_default();
+        if let Some(package) = package {
+            package.record_coverage(finding, sources, coverage);
+        } else {
+            coverage.unassigned = true;
+        }
+    })
+}
+
+fn parse_observations(
+    bytes: &[u8],
+    verification: Option<Verification<'_>>,
+    mut record: impl FnMut(&NormalizedFinding, Option<&NativePackage>),
+) -> Result<Vec<NormalizedFinding>, Error> {
     let report: GrypeReport =
         serde_json::from_slice(bytes).map_err(|error| invalid_report("Grype", &error))?;
     let mut findings: BTreeMap<String, NormalizedFinding> = BTreeMap::new();
     for entry in report.matches {
-        let finding = entry.into_finding(verification.as_ref())?;
+        let (finding, package) = entry.into_finding(verification.as_ref())?;
+        record(&finding, package);
         match findings.entry(finding.fingerprint.clone()) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(finding);
@@ -576,7 +719,7 @@ pub(super) fn parse(
         }
     }
     for entry in report.ignored_matches.into_iter().flatten() {
-        let finding = entry.into_finding(verification.as_ref())?;
+        let (finding, package) = entry.into_finding(verification.as_ref())?;
         if !findings.get(&finding.fingerprint).is_some_and(|included| {
             included.severity == finding.severity
                 && included.match_evidence == finding.match_evidence
@@ -585,6 +728,7 @@ pub(super) fn parse(
                 "Grype filters suppressed findings tracked by CVEC. Review Grype's ignore, fix-state, or VEX settings and retry the scan.".into(),
             ));
         }
+        record(&finding, package);
     }
     Ok(findings.into_values().collect())
 }
@@ -647,6 +791,40 @@ mod tests {
                     .relative_path
                     .as_deref(),
                 Some("package-lock.json")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_primary_location_can_confirm_a_project_package_version() {
+        use crate::core::models::CoveredPackage;
+
+        for (role, expected) in [
+            ("supporting", FindingMatchKind::Unverified),
+            ("primary", FindingMatchKind::PackageVersion),
+        ] {
+            let mut artifact = package();
+            artifact["locations"][0]["annotations"] = json!({ "evidence": role });
+            let mut source = SourceInventory::parse(
+                &serde_json::to_vec(&json!({ "artifacts": [artifact] })).unwrap(),
+            )
+            .unwrap();
+            source.project_proofs = Some(BTreeMap::from([(
+                "package-lock.json".into(),
+                BTreeSet::from([CoveredPackage {
+                    name: "example".into(),
+                    version: "1.0.0".into(),
+                }]),
+            )]));
+            let findings = parse(
+                &report(artifact, "High", "exact-direct-match"),
+                Some(Verification::Native(&source)),
+            )
+            .unwrap();
+            assert_eq!(findings[0].match_evidence.as_ref().unwrap().kind, expected);
+            assert_eq!(
+                findings[0].fix_version.is_some(),
+                !expected.requires_review()
             );
         }
     }
@@ -799,7 +977,9 @@ mod tests {
         }))
         .unwrap();
         let source = SourceInventory::parse_cyclonedx(&cyclonedx).unwrap();
-        let (packages, ..) = super::super::parse_cyclonedx_inventory(&cyclonedx).unwrap();
+        let packages = super::super::parse_cyclonedx_inventory(&cyclonedx)
+            .unwrap()
+            .packages;
         for (id, kind, location, fix) in [
             ("cdx-binary", FindingMatchKind::GoModule, Some(path), None),
             (
@@ -873,7 +1053,9 @@ mod tests {
             })).collect::<Vec<_>>();
             let cyclonedx = serde_json::to_vec(&json!({ "bomFormat": "CycloneDX", "specVersion": "1.6", "components": components })).unwrap();
             let cdx_source = SourceInventory::parse_cyclonedx(&cyclonedx).unwrap();
-            let (packages, ..) = super::super::parse_cyclonedx_inventory(&cyclonedx).unwrap();
+            let packages = super::super::parse_cyclonedx_inventory(&cyclonedx)
+                .unwrap()
+                .packages;
             for verification in [
                 Verification::Native(&source),
                 Verification::CycloneDx {

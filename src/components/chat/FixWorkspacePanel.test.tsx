@@ -287,6 +287,17 @@ describe("Provider fix workspace", () => {
     expect(screen.getByRole("tab", { name: "Rescan: 0 findings" })).toBeVisible();
   });
 
+  it("confirms a selected fix when unrelated findings lack comparable evidence", async () => {
+    snapshot.workspace.findingFingerprint = "selected";
+    snapshot.workspace.rescan = { findingCount: 0, findings: [], notDetected: null, targetDetected: false,
+      digest: snapshot.diff!.digest, stale: false, scannedAt: "2026-11-12T00:00:00Z", scannerVersions: "Fixture scanners" };
+    render(<FixWorkspacePanel {...props} findingFingerprint="selected" />);
+    await userEvent.click(await screen.findByRole("tab", { name: /^Rescan/ }));
+    expect(screen.getByText(/could not verify a comparison for all baseline findings/)).toBeVisible();
+    expect(screen.getByText(/selected advisory was not detected/)).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Use the changes" })).toBeVisible();
+  });
+
   it("only suggests applying a fix after a current comparable rescan", async () => {
     const current = fixSnapshot();
     const fresh = {
@@ -303,7 +314,7 @@ describe("Provider fix workspace", () => {
     mocks.get.mockImplementation(async () => refreshed);
     render(<FixWorkspacePanel {...props} />);
     await userEvent.click(await screen.findByRole("tab", { name: /^Rescan/ }));
-    expect(screen.getByText(/could not be compared with this worktree/)).toBeVisible();
+    expect(screen.getByText(/could not verify a comparison for all baseline findings/)).toBeVisible();
     expect(screen.getByRole("heading", { name: "Worktree files" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Copy branch" })).toHaveTextContent("Copy branch");
     expect(screen.getByRole("button", { name: "Copy worktree path" })).toHaveTextContent("Copy worktree path");

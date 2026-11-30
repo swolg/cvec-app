@@ -217,7 +217,7 @@ export function RepositoryWorkspace({
   function refreshOverview() {
     if (selectedRepoId === null) return;
     overviewCache.invalidate(selectedRepoId);
-    setRefreshRevision((value) => value + 1);
+    if (selectedRepoRef.current === selectedRepoId) setRefreshRevision((value) => value + 1);
   }
 
   const selectRepository = useCallback((repoId: number) => {
@@ -520,6 +520,7 @@ function RepositoryDetail({ detail, dependencyRevision, refreshingInventory, sel
           <RepositoryCoverage
             detail={detail}
             lastSuccessfulScan={lastSuccessfulScan}
+            onRefreshOverview={onRefreshOverview}
             onOpenDeclaredReview={() => openReview("coverage", undefined, undefined, undefined, true)}
           />
         ) : null}
@@ -595,7 +596,7 @@ function Overview({ detail, lastSuccessfulScan, monitoring, onOpenCoverage, onOp
               <h3 className="text-sm font-semibold text-ink">Recent repository findings</h3>
               <p className="mt-1 text-xs text-ink-subtle">
                 {declaredAdvisoryCount > 0
-                  ? "Confirmed findings and declared advisory checks from the latest scan."
+                  ? "Inventory findings and declared advisory checks from the latest scan."
                   : "Open findings from the last successful scan."}
               </p>
             </div>
@@ -618,7 +619,7 @@ function Overview({ detail, lastSuccessfulScan, monitoring, onOpenCoverage, onOp
                   aria-pressed={activeFindingsTab === "confirmed"}
                   onClick={() => setFindingsTab("confirmed")}
                 >
-                  Confirmed ({openFindingCount})
+                  Inventory ({openFindingCount})
                 </Button>
                 <Button
                   size="xs"

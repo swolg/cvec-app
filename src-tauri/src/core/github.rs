@@ -148,6 +148,14 @@ pub fn parse_github_url(value: &str) -> Result<GithubRepoRef, Error> {
 }
 
 pub fn is_dependency_input_path(path: &str) -> bool {
+    dependency_input_path(path, true)
+}
+
+pub(super) fn is_known_dependency_input(path: &str) -> bool {
+    dependency_input_path(path, false)
+}
+
+fn dependency_input_path(path: &str, include_other_locks: bool) -> bool {
     let normalized = path.trim_matches('/').replace('\\', "/");
     if normalized.is_empty()
         || normalized.starts_with(".git/")
@@ -162,62 +170,51 @@ pub fn is_dependency_input_path(path: &str) -> bool {
     let name = normalized.rsplit('/').next().unwrap_or(&normalized);
     let name_lower = name.to_ascii_lowercase();
 
-    if matches!(
-        name_lower.as_str(),
-        "package.json"
-            | "package-lock.json"
-            | "npm-shrinkwrap.json"
-            | "bun.lock"
-            | "bun.lockb"
-            | "deno.lock"
-            | "yarn.lock"
-            | "pnpm-lock.yaml"
-            | "pnpm-workspace.yaml"
-            | "pyproject.toml"
-            | "poetry.lock"
-            | "pylock.toml"
-            | "pdm.lock"
-            | "setup.py"
-            | "setup.cfg"
-            | "uv.lock"
-            | "pipfile"
-            | "pipfile.lock"
-            | "packages.lock.json"
-            | "packages.config"
-            | "project.assets.json"
-            | "nuget.config"
-            | "global.json"
-            | "directory.build.props"
-            | "directory.build.targets"
-            | "directory.packages.props"
-            | "go.work"
-            | "go.mod"
-            | "go.sum"
-            | "cargo.toml"
-            | "cargo.lock"
-            | "pom.xml"
-            | "build.gradle"
-            | "build.gradle.kts"
-            | "settings.gradle"
-            | "settings.gradle.kts"
-            | "gradle.lockfile"
-            | "composer.json"
-            | "composer.lock"
-            | "gemfile"
-            | "gemfile.lock"
-            | "gems.locked"
-            | "mix.exs"
-            | "mix.lock"
-            | "dockerfile"
-            | "docker-compose.yml"
-            | "docker-compose.yaml"
-            | "compose.yml"
-            | "compose.yaml"
-            | ".gitlab-ci.yml"
-            | "jenkinsfile"
-            | "chart.yaml"
-            | "values.yaml"
-    ) {
+    if std::path::Path::new(&normalized).ends_with(".cargo/config.toml")
+        || std::path::Path::new(&normalized).ends_with(".cargo/config")
+        || super::project_files::ProjectFiles::for_name(name).is_some()
+        || (include_other_locks && super::project_files::lockfile_name(&name_lower))
+        || matches!(
+            name_lower.as_str(),
+            "project.pbxproj"
+                | "contents.xcworkspacedata"
+                | "package.json"
+                | "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "bun.lock"
+                | "bun.lockb"
+                | "yarn.lock"
+                | "pnpm-lock.yaml"
+                | "pnpm-workspace.yaml"
+                | "pyproject.toml"
+                | "poetry.lock"
+                | "pylock.toml"
+                | "pdm.lock"
+                | "uv.lock"
+                | "packages.lock.json"
+                | "packages.config"
+                | "project.assets.json"
+                | "nuget.config"
+                | "global.json"
+                | "directory.build.props"
+                | "directory.build.targets"
+                | "directory.packages.props"
+                | "go.work"
+                | "cargo.toml"
+                | "cargo.lock"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+                | "dockerfile"
+                | "docker-compose.yml"
+                | "docker-compose.yaml"
+                | "compose.yml"
+                | "compose.yaml"
+                | ".gitlab-ci.yml"
+                | "jenkinsfile"
+                | "chart.yaml"
+                | "values.yaml"
+        )
+    {
         return true;
     }
 
@@ -916,8 +913,17 @@ mod tests {
             "uv.lock",
             "go.mod",
             "Cargo.lock",
+            ".cargo/config.toml",
+            "apps/native/.cargo/config",
             "pom.xml",
             "build.gradle.kts",
+            "app/pubspec.yaml",
+            "app/pubspec.lock",
+            "Sources/Package.swift",
+            "App.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+            "App.xcodeproj/project.pbxproj",
+            "ios/Podfile",
+            "ios/Podfile.lock",
             ".github/workflows/deploy.yml",
             ".gitlab-ci.yml",
             "Dockerfile.prod",
@@ -934,6 +940,7 @@ mod tests {
             ".github/ISSUE_TEMPLATE/bug.yml",
             "../package.json",
             ".git/config",
+            ".cargo/credentials.toml",
         ] {
             assert!(!is_dependency_input_path(path), "{path}");
         }

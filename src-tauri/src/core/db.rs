@@ -66,7 +66,8 @@ use super::scanner::package_identity;
 
 const EXTERNAL_INTEL_TOPICS_SETTING: &str = "external_intel_topics";
 const ONBOARDING_SETTING: &str = "onboarding";
-const SCHEMA_VERSION: i64 = 11;
+// Older writers cannot preserve the coverage required to close a retained finding.
+const SCHEMA_VERSION: i64 = 12;
 const INTERRUPTED_SCAN_ERROR: &str = "The application exited before this scan completed.";
 
 #[derive(Debug, Clone)]
@@ -2574,10 +2575,7 @@ impl Database {
                 || !previous_findings.is_empty(),
         );
         let packages = match latest_completed.as_ref() {
-            Some(run) => {
-                let packages = self.packages_for_run(&transaction, repo_id, run.id)?;
-                aggregate_repo_packages(packages, &findings)
-            }
+            Some(run) => inventory::packages_for_run(&transaction, repo_id, run.id)?,
             None => Vec::new(),
         };
         let assets = self.repo_assets(&transaction, repo_id)?;
@@ -4105,7 +4103,7 @@ impl Database {
         let transaction =
             Self::begin_scan_completion(&mut connection, input.repo_id, input.run_id)?;
         let previous = Self::previous_completed_scan(&transaction, input.repo_id, input.run_id)?;
-        Self::persist_scan(&transaction, input, &now(), previous, None, &[])?;
+        Self::persist_scan(&transaction, input, &now(), previous, None)?;
         transaction.commit()?;
         Ok(())
     }
@@ -4123,21 +4121,6 @@ impl Database {
         let mut transaction = Self::begin_scan_completion(&mut connection, repo_id, run_id)?;
         let previous = Self::previous_completed_scan(&transaction, repo_id, run_id)?;
         let severities = Self::finding_severities(&transaction, previous)?;
-        if let (Some(previous), Some(evidence)) = (previous, output.evidence.as_ref()) {
-            if !Self::scan_scope_matches_on(&transaction, repo_id, previous, evidence)? {
-                let detected: HashSet<_> = output
-                    .findings
-                    .iter()
-                    .map(|finding| finding.fingerprint.as_str())
-                    .collect();
-                if severities
-                    .iter()
-                    .any(|(fingerprint, _)| !detected.contains(fingerprint.as_str()))
-                {
-                    return Err(Error::Scanner("Incomplete scan evidence: The scan scope changed and some previous findings could not be verified. Previous results were retained. Retry with the prior scope.".into()));
-                }
-            }
-        }
         let changes = scan_finding_changes(severities, &output.findings);
         let finished_at = now();
         if let Some((info, files)) = remote {
@@ -4149,15 +4132,6 @@ impl Database {
             Self::update_github_sync_metadata(&transaction, repo_id, info, files, &finished_at)?;
         }
         self.replace_repo_assets_on(&transaction, repo_id, assets)?;
-        let scope = output
-            .evidence
-            .as_ref()
-            .map(|evidence| serde_json::to_string(&evidence.scope))
-            .transpose()?;
-        let coverage_warnings = output
-            .evidence
-            .as_ref()
-            .map_or(&[][..], |evidence| evidence.coverage_warnings.as_slice());
         let resolved_findings = Self::persist_scan(
             &transaction,
             ScanCompletion {
@@ -4171,8 +4145,7 @@ impl Database {
             },
             &finished_at,
             previous,
-            scope.as_deref(),
-            coverage_warnings,
+            output.evidence.as_ref(),
         )?;
         if let Some(evidence) = output.evidence.as_ref().filter(|evidence| {
             !evidence.nuget_projects.is_empty() || evidence.nuget_advisories.is_some()
@@ -4190,6 +4163,16 @@ impl Database {
                     run_id,
                     repo_id
                 ],
+            )?;
+        }
+        if let Some(report) = output
+            .evidence
+            .as_ref()
+            .and_then(|evidence| evidence.project_coverage.as_ref())
+        {
+            transaction.execute(
+                "UPDATE scan_runs SET project_coverage_json=?1, project_coverage_complete=?2 WHERE id=?3 AND repo_id=?4",
+                params![serde_json::to_string(report)?, report.is_complete(), run_id, repo_id],
             )?;
         }
         let (reopened, review_warning) =
@@ -4222,32 +4205,52 @@ impl Database {
         })
     }
 
-    pub(crate) fn scan_scope_matches(
+    pub(crate) fn comparable_findings(
         &self,
         repo_id: i64,
         run_id: i64,
         evidence: &super::scanner::ScanEvidence,
-    ) -> Result<bool, Error> {
-        Self::scan_scope_matches_on(&self.connect()?, repo_id, run_id, evidence)
+    ) -> Result<Option<HashSet<String>>, Error> {
+        let mut connection = self.connect()?;
+        let tx = connection.transaction()?;
+        let Some(scope) = Self::stored_scan_scope(&tx, repo_id, run_id)? else {
+            return Ok(None);
+        };
+        let comparable_scan = scope
+            .as_ref()
+            .map_or(evidence.default_scope, |scope| evidence.scope.covers(scope));
+        let mut comparable = HashSet::new();
+        let mut has_baseline_findings = false;
+        Self::visit_finding_coverage(
+            &tx,
+            repo_id,
+            run_id,
+            evidence,
+            |fingerprint, _, pending, _| {
+                has_baseline_findings = true;
+                if pending.is_empty() {
+                    comparable.insert(fingerprint.to_owned());
+                }
+                Ok(())
+            },
+        )?;
+        Ok((comparable_scan || has_baseline_findings).then_some(comparable))
     }
 
-    fn scan_scope_matches_on(
+    fn stored_scan_scope(
         connection: &Connection,
         repo_id: i64,
         run_id: i64,
-        evidence: &super::scanner::ScanEvidence,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<Option<super::scanner::ScanScope>>, Error> {
         let previous_scope = connection.query_row(
             "SELECT scan_scope FROM scan_runs WHERE repo_id = ?1 AND id = ?2 AND status = 'completed'",
             params![repo_id, run_id],
             |row| row.get::<_, Option<String>>(0),
         ).optional()?;
         Ok(match previous_scope {
-            Some(Some(scope)) => evidence.scope.covers(&scope),
-            // Older scans lack a scope fingerprint. Compare them only to a
-            // scan using Syft's full, default cataloging scope.
-            Some(None) => evidence.default_scope,
-            None => false,
+            Some(Some(scope)) => serde_json::from_str(&scope).ok().map(Some),
+            Some(None) => Some(None), // A completed scan from before scope tracking.
+            None => None,
         })
     }
 
@@ -4304,13 +4307,140 @@ impl Database {
         Ok(transaction)
     }
 
+    fn visit_finding_coverage(
+        connection: &Connection,
+        repo_id: i64,
+        previous: i64,
+        evidence: &super::scanner::ScanEvidence,
+        mut visit: impl FnMut(&str, Option<String>, Vec<i64>, bool) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut scopes = HashMap::new();
+        let mut statement = connection.prepare(
+            "SELECT fingerprint, coverage_basis_scan_ids, match_evidence_json, finding_coverage_json, package_name
+             FROM vulnerabilities WHERE repo_id=?1 AND scan_run_id=?2",
+        )?;
+        let mut historical_coverage = connection.prepare_cached(
+            "SELECT finding_coverage_json FROM vulnerabilities
+             WHERE repo_id=?1 AND scan_run_id=?2 AND fingerprint=?3",
+        )?;
+        let mut rows = statement.query(params![repo_id, previous])?;
+        while let Some(row) = rows.next()? {
+            let fingerprint: String = row.get(0)?;
+            let saved_basis: Option<String> = row.get(1)?;
+            let basis = saved_basis
+                .as_deref()
+                .map(serde_json::from_str::<Vec<i64>>)
+                .transpose()?
+                .unwrap_or_else(|| vec![previous]);
+            let name: String = row.get(4)?;
+            let current_coverage = evidence.finding_coverage.get(&fingerprint);
+            let mut pending = Vec::new();
+            let mut equivalent_pending = false;
+            for basis_run in basis {
+                let scope = match scopes.entry(basis_run) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(Self::stored_scan_scope(connection, repo_id, basis_run)?)
+                    }
+                };
+                let saved_coverage: Option<String> = if basis_run == previous {
+                    row.get(3)?
+                } else {
+                    historical_coverage
+                        .query_row(params![repo_id, basis_run, fingerprint], |row| row.get(0))
+                        .optional()?
+                        .flatten()
+                };
+                let coverage = saved_coverage
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?;
+                let covered = match scope {
+                    Some(Some(scope)) => evidence.covers_finding(scope, coverage.as_ref(), &name),
+                    Some(None) => evidence.default_scope,
+                    None => false,
+                };
+                if !covered {
+                    pending.push(basis_run);
+                    equivalent_pending |= scope.as_ref().and_then(Option::as_ref)
+                        == Some(&evidence.scope)
+                        && coverage.as_ref() == current_coverage;
+                }
+            }
+            visit(&fingerprint, row.get(2)?, pending, equivalent_pending)?;
+        }
+        Ok(())
+    }
+
+    fn retain_findings_outside_scan_scope(
+        transaction: &Transaction<'_>,
+        repo_id: i64,
+        run_id: i64,
+        previous: i64,
+        observed: &HashSet<&str>,
+        evidence: &super::scanner::ScanEvidence,
+    ) -> Result<u32, Error> {
+        let mut retained = 0;
+        Self::visit_finding_coverage(
+            transaction,
+            repo_id,
+            previous,
+            evidence,
+            |fingerprint, match_evidence, mut pending, equivalent_pending| {
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                if observed.contains(fingerprint) {
+                    // A new observation made with different coverage can add evidence
+                    // without replacing earlier scope requirements for this finding.
+                    if !equivalent_pending {
+                        pending.push(run_id);
+                    }
+                    transaction
+                        .prepare_cached(
+                            "UPDATE vulnerabilities SET coverage_basis_scan_ids=?3
+                     WHERE scan_run_id=?1 AND fingerprint=?2",
+                        )?
+                        .execute(params![
+                            run_id,
+                            fingerprint,
+                            serde_json::to_string(&pending)?
+                        ])?;
+                    return Ok(());
+                }
+
+                let mut match_evidence = match_evidence
+                    .and_then(|value| {
+                        serde_json::from_str::<super::models::FindingMatchEvidence>(&value).ok()
+                    })
+                    .unwrap_or(super::models::FindingMatchEvidence {
+                        kind: super::models::FindingMatchKind::Unverified,
+                        relative_path: None,
+                        bundled_tool: None,
+                    });
+                match_evidence.kind = super::models::FindingMatchKind::Unverified;
+                retained += transaction.prepare_cached(
+                "INSERT INTO vulnerabilities
+                 (repo_id, scan_run_id, fingerprint, advisory_id, package_name, package_version, package_type,
+                  package_url, severity, title, source_url, advisory_details_json, match_evidence_json, coverage_basis_scan_ids, observed_in_scan)
+                 SELECT repo_id, ?3, fingerprint, advisory_id, package_name, package_version, package_type,
+                        package_url, severity, title, source_url, advisory_details_json, ?5, ?6, 0
+                 FROM vulnerabilities WHERE repo_id=?1 AND scan_run_id=?2 AND fingerprint=?4",
+            )?.execute(params![
+                repo_id, previous, run_id, fingerprint, serde_json::to_string(&match_evidence)?, serde_json::to_string(&pending)?,
+            ])? as u32;
+                Ok(())
+            },
+        )?;
+        Ok(retained)
+    }
+
     fn persist_scan(
         transaction: &Transaction<'_>,
         input: ScanCompletion<'_>,
         finished_at: &str,
         previous: Option<i64>,
-        scope: Option<&str>,
-        coverage_warnings: &[String],
+        evidence: Option<&super::scanner::ScanEvidence>,
     ) -> Result<u32, Error> {
         let ScanCompletion {
             repo_id,
@@ -4322,12 +4452,16 @@ impl Database {
             delta,
         } = input;
         for finding in findings {
+            let coverage = evidence
+                .and_then(|evidence| evidence.finding_coverage.get(&finding.fingerprint))
+                .map(serde_json::to_string)
+                .transpose()?;
             transaction.prepare_cached(
                 r#"
 	                INSERT INTO vulnerabilities
-	                (repo_id, scan_run_id, fingerprint, advisory_id, package_name, package_version, package_type,
-	                 package_url, severity, fix_version, title, source_url, advisory_details_json, match_evidence_json)
-	                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+	                 (repo_id, scan_run_id, fingerprint, advisory_id, package_name, package_version, package_type,
+	                  package_url, severity, fix_version, title, source_url, advisory_details_json, match_evidence_json, finding_coverage_json)
+	                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 "#,
             )?.execute(params![
                     repo_id,
@@ -4347,7 +4481,8 @@ impl Database {
 	                        .as_ref()
 	                        .map(serde_json::to_string)
 	                        .transpose()?,
-                    finding.match_evidence.as_ref().map(serde_json::to_string).transpose()?
+	                    finding.match_evidence.as_ref().map(serde_json::to_string).transpose()?,
+	                    coverage
 	                ],
 	            )?;
         }
@@ -4356,6 +4491,26 @@ impl Database {
             .iter()
             .map(|finding| finding.fingerprint.as_str())
             .collect();
+        let mut coverage_warnings =
+            evidence.map_or_else(Vec::new, |evidence| evidence.coverage_warnings.clone());
+        if let (Some(previous), Some(evidence)) = (previous, evidence) {
+            let retained = Self::retain_findings_outside_scan_scope(
+                transaction,
+                repo_id,
+                run_id,
+                previous,
+                &finding_keys,
+                evidence,
+            )?;
+            if retained > 0 {
+                coverage_warnings.push(format!(
+                    "{retained} previous finding(s) remain open pending verification of their earlier scan scope."
+                ));
+            }
+        }
+        let scope = evidence
+            .map(|evidence| serde_json::to_string(&evidence.scope))
+            .transpose()?;
         for evidence in remediation_evidence
             .iter()
             .filter(|evidence| finding_keys.contains(evidence.fingerprint.as_str()))
@@ -4467,7 +4622,7 @@ impl Database {
                 scope,
                 delta.new_other_count,
                 resolved_other,
-                serde_json::to_string(coverage_warnings)?,
+                serde_json::to_string(&coverage_warnings)?,
             ],
         )?;
 
@@ -4816,6 +4971,12 @@ impl Database {
               scope TEXT NOT NULL CHECK(length(scope) BETWEEN 1 AND 1024),
               text TEXT NOT NULL CHECK(length(text) <= 65536),
               PRIMARY KEY(repository_id, scope)
+            );
+
+            CREATE TABLE IF NOT EXISTS repository_build_graphs (
+              repo_id INTEGER PRIMARY KEY REFERENCES repos(id) ON DELETE CASCADE,
+              revision TEXT NOT NULL,
+              graph_json TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS artifact_scans (
@@ -5167,7 +5328,7 @@ impl Database {
         self.ensure_repo_columns(&connection)?;
         self.ensure_scan_run_columns(&connection)?;
         self.ensure_notification_columns(&connection)?;
-        self.ensure_vulnerability_columns(&connection)?;
+        self.ensure_vulnerability_columns(&mut connection)?;
         self.ensure_external_intel_columns(&connection)?;
         self.ensure_companion_thread_columns(&connection)?;
         self.ensure_provider_driver_constraints(&mut connection)?;
@@ -5632,6 +5793,8 @@ impl Database {
             ("coverage_warnings_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("nuget_projects_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("nuget_advisories_json", "TEXT"),
+            ("project_coverage_json", "TEXT"),
+            ("project_coverage_complete", "INTEGER"),
             ("scan_scope", "TEXT"),
             ("evidence_complete", "INTEGER NOT NULL DEFAULT 0"),
         ] {
@@ -5648,26 +5811,48 @@ impl Database {
         Ok(())
     }
 
-    fn ensure_vulnerability_columns(&self, connection: &Connection) -> Result<(), Error> {
+    fn ensure_vulnerability_columns(&self, connection: &mut Connection) -> Result<(), Error> {
         let mut statement = connection.prepare("PRAGMA table_info(vulnerabilities)")?;
         let columns = statement
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<Result<Vec<_>, _>>()?;
 
+        drop(statement);
+        let tx = connection.transaction()?;
         for (column, definition) in [
             ("package_url", "TEXT"),
             ("advisory_details_json", "TEXT"),
             ("match_evidence_json", "TEXT"),
+            ("coverage_basis_scan_ids", "TEXT"),
+            ("finding_coverage_json", "TEXT"),
+            ("observed_in_scan", "INTEGER NOT NULL DEFAULT 1"),
         ] {
             if columns.iter().any(|existing| existing == column) {
                 continue;
             }
-            connection.execute(
+            tx.execute(
                 &format!("ALTER TABLE vulnerabilities ADD COLUMN {column} {definition}"),
                 [],
             )?;
         }
 
+        if !columns.iter().any(|column| column == "observed_in_scan")
+            && columns
+                .iter()
+                .any(|column| column == "coverage_basis_scan_ids")
+        {
+            // Earlier retention rows copied the match, but only a real observation
+            // received remediation evidence, even when its source was unavailable.
+            tx.execute(
+                "UPDATE vulnerabilities AS v SET observed_in_scan=0
+                 WHERE coverage_basis_scan_ids IS NOT NULL AND finding_coverage_json IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM json_each(v.coverage_basis_scan_ids) WHERE value=v.scan_run_id)
+                   AND NOT EXISTS (SELECT 1 FROM vulnerability_remediation_evidence e
+                       WHERE e.repo_id=v.repo_id AND e.scan_run_id=v.scan_run_id AND e.fingerprint=v.fingerprint)",
+                [],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -5925,34 +6110,6 @@ impl Database {
                 match_evidence: row
                     .get::<_, Option<String>>(11)?
                     .and_then(|value| serde_json::from_str(&value).ok()),
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    fn packages_for_run(
-        &self,
-        connection: &Connection,
-        repo_id: i64,
-        run_id: i64,
-    ) -> Result<Vec<RepoPackage>, Error> {
-        let mut statement = connection.prepare(
-            r#"
-            SELECT name, version, package_type, package_url
-            FROM scan_packages
-            WHERE repo_id = ?1 AND scan_run_id = ?2
-            ORDER BY name, version
-            "#,
-        )?;
-        let rows = statement.query_map(params![repo_id, run_id], |row| {
-            Ok(RepoPackage {
-                name: row.get(0)?,
-                version: row.get(1)?,
-                package_type: row.get(2)?,
-                package_url: row.get(3)?,
-                highest_severity: None,
-                finding_count: 0,
-                fix_available: false,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -6665,84 +6822,12 @@ fn repo_finding_intel_from_advisory_details(
     }
 }
 
-fn aggregate_repo_packages(
-    mut packages: Vec<RepoPackage>,
-    findings: &[RepoFinding],
-) -> Vec<RepoPackage> {
-    let mut package_indexes = std::collections::BTreeMap::new();
-    for (index, package) in packages.iter().enumerate() {
-        package_indexes.insert(
-            package_identity(
-                package.package_url.as_deref(),
-                &package.name,
-                package.version.as_deref(),
-                package.package_type.as_deref(),
-            ),
-            index,
-        );
-    }
-
-    for finding in findings
-        .iter()
-        .filter(|finding| finding.state != RepoFindingState::Resolved)
-    {
-        let identity = package_identity(
-            finding.package_url.as_deref(),
-            &finding.package_name,
-            finding.package_version.as_deref(),
-            finding.package_type.as_deref(),
-        );
-        if !package_indexes.contains_key(&identity) {
-            let index = packages.len();
-            packages.push(RepoPackage {
-                name: finding.package_name.clone(),
-                version: finding.package_version.clone(),
-                package_type: finding.package_type.clone(),
-                package_url: finding.package_url.clone(),
-                highest_severity: None,
-                finding_count: 0,
-                fix_available: false,
-            });
-            package_indexes.insert(identity.clone(), index);
-        }
-
-        if let Some(package) = package_indexes
-            .get(&identity)
-            .and_then(|index| packages.get_mut(*index))
-        {
-            package.finding_count += 1;
-            package.fix_available = package.fix_available || finding.fix_version.is_some();
-            if package
-                .highest_severity
-                .as_ref()
-                .map(|severity| severity_rank(&finding.severity) > severity_rank(severity))
-                .unwrap_or(true)
-            {
-                package.highest_severity = Some(finding.severity);
-            }
-        }
-    }
-
-    packages.sort_by(|left, right| {
-        severity_rank_opt(right.highest_severity.as_ref())
-            .cmp(&severity_rank_opt(left.highest_severity.as_ref()))
-            .then_with(|| right.finding_count.cmp(&left.finding_count))
-            .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.version.cmp(&right.version))
-    });
-    packages
-}
-
 fn finding_state_rank(state: &RepoFindingState) -> u8 {
     match state {
         RepoFindingState::New => 2,
         RepoFindingState::Open => 1,
         RepoFindingState::Resolved => 0,
     }
-}
-
-fn severity_rank_opt(severity: Option<&Severity>) -> u8 {
-    severity.map(severity_rank).unwrap_or(0)
 }
 
 fn severity_rank(severity: &Severity) -> u8 {
@@ -7024,7 +7109,7 @@ const SCAN_RUN_DETAILS: &str = r#"
            (SELECT COUNT(*) FROM vulnerabilities v WHERE v.scan_run_id=scan_runs.id AND v.severity='CRITICAL') AS open_critical,
            new_other_count, resolved_other_count,
            (SELECT COUNT(*) FROM vulnerabilities v WHERE v.scan_run_id=scan_runs.id AND v.severity NOT IN ('CRITICAL','HIGH','MEDIUM')) AS open_other,
-           coverage_warnings_json
+           coverage_warnings_json, project_coverage_complete
     FROM scan_runs
 "#;
 
@@ -7054,6 +7139,7 @@ fn scan_run_from_row(row: &Row<'_>) -> rusqlite::Result<RepoScanRun> {
         resolved_other: row.get(21)?,
         open_other: row.get(22)?,
         coverage_warnings: serde_json::from_str(row.get_ref(23)?.as_str()?).unwrap_or_default(),
+        project_coverage_complete: row.get(24)?,
     })
 }
 
@@ -8505,6 +8591,176 @@ mod tests {
         );
         assert_eq!(second.list_repo_summaries().expect("summaries").len(), 1);
         assert_eq!(second.repo_detail(1).expect("detail").findings.len(), 1);
+    }
+
+    #[test]
+    fn project_coverage_is_stored_per_completed_scan_and_repository() {
+        use crate::core::models::{
+            CoveredPackage, DependencyCoverageReport, DependencyCoverageStatus,
+            DependencyTargetCoverage,
+        };
+        use crate::core::scanner::ScanEvidence;
+
+        let temp = tempdir().unwrap();
+        let db = Database::new(temp.path().join("coverage.db")).unwrap();
+        seed_companion_repository(&db, 1, "first");
+        seed_companion_repository(&db, 2, "second");
+        insert_completed_run(&db.connect().unwrap(), 1, 1, "2026-08-17T12:00:00Z".into());
+        assert!(db.repo_project_coverage(1, 1).unwrap().is_none());
+        assert_eq!(
+            db.repo_overview(1)
+                .unwrap()
+                .overview
+                .latest_completed_scan
+                .unwrap()
+                .project_coverage_complete,
+            None
+        );
+
+        let report = DependencyCoverageReport {
+            total_targets: 1,
+            verified_targets: 1,
+            projects_with_unknown_targets: 1,
+            truncated: false,
+            targets: vec![
+                DependencyTargetCoverage {
+                    project_path: "build.gradle.kts".into(),
+                    ecosystem: "Gradle".into(),
+                    target: "Build configurations".into(),
+                    status: DependencyCoverageStatus::TargetListUnknown,
+                    source_path: None,
+                    reason: Some("Supply the expected build targets.".into()),
+                    package_count: 0,
+                    packages: Vec::new(),
+                },
+                DependencyTargetCoverage {
+                    project_path: "build.gradle.kts".into(),
+                    ecosystem: "Gradle".into(),
+                    target: "runtimeClasspath".into(),
+                    status: DependencyCoverageStatus::Verified,
+                    source_path: Some("Imported build graph".into()),
+                    reason: None,
+                    package_count: 1,
+                    packages: vec![CoveredPackage {
+                        name: "fixture".into(),
+                        version: "1.0.0".into(),
+                    }],
+                },
+            ],
+        };
+        let run = db
+            .insert_scan_start(
+                1,
+                &ScannerVersions {
+                    syft: "fixture".into(),
+                    grype: "fixture".into(),
+                },
+            )
+            .unwrap();
+        assert!(db.repo_project_coverage(1, run).is_err());
+        let mut evidence = ScanEvidence::for_nuget_test(temp.path(), Vec::new(), Vec::new(), None);
+        evidence.project_coverage = Some(report.clone());
+        db.complete_repository_scan(
+            1,
+            run,
+            &ScanOutput {
+                findings: Vec::new(),
+                packages: Vec::new(),
+                remediation_evidence: Vec::new(),
+                evidence: Some(evidence),
+            },
+            &SourceSnapshot::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.repo_project_coverage(1, run).unwrap(), Some(report));
+        assert_eq!(
+            db.repo_overview(1)
+                .unwrap()
+                .overview
+                .latest_completed_scan
+                .unwrap()
+                .project_coverage_complete,
+            Some(false)
+        );
+        assert!(db.repo_project_coverage(2, run).is_err());
+    }
+
+    #[test]
+    fn a_partial_observation_preserves_earlier_coverage_required_to_resolve_a_finding() {
+        let temp = tempdir().unwrap();
+        let db = Database::new(temp.path().join("partial-coverage.db")).unwrap();
+        seed_companion_repository(&db, 1, "fixture");
+        let finding = NormalizedFinding {
+            fingerprint: "coverage-fixture-v1".into(),
+            advisory_id: "GHSA-fixture".into(),
+            package_name: "fixture".into(),
+            package_version: Some("1.0.0".into()),
+            package_type: Some("npm".into()),
+            package_url: Some("pkg:npm/fixture@1.0.0".into()),
+            severity: Severity::High,
+            fix_version: Some("2.0.0".into()),
+            title: None,
+            source_url: None,
+            advisory_details: None,
+            match_evidence: None,
+        };
+        let save = |gap: Option<&str>, observed: bool| {
+            let run = db
+                .insert_scan_start(
+                    1,
+                    &ScannerVersions {
+                        syft: "fixture".into(),
+                        grype: "fixture".into(),
+                    },
+                )
+                .unwrap();
+            let evidence = crate::core::scanner::ScanEvidence::for_nuget_test(
+                temp.path(),
+                gap.map(str::to_owned).into_iter().collect(),
+                Vec::new(),
+                None,
+            );
+            let changes = db
+                .complete_repository_scan(
+                    1,
+                    run,
+                    &ScanOutput {
+                        findings: observed.then(|| finding.clone()).into_iter().collect(),
+                        packages: Vec::new(),
+                        remediation_evidence: Vec::new(),
+                        evidence: Some(evidence),
+                    },
+                    &SourceSnapshot::default(),
+                    &[],
+                    None,
+                )
+                .unwrap();
+            (run, changes)
+        };
+        let (_, baseline) = save(None, true);
+        assert_eq!(baseline.new_findings, 1);
+        let (_, narrower) = save(Some("One project resolution is unavailable."), true);
+        assert_eq!(narrower.new_findings, 0);
+        for _ in 0..2 {
+            let (run, partial) = save(Some("One project resolution is unavailable."), false);
+            assert_eq!(partial.new_findings, 0);
+            assert_eq!(partial.resolved_findings, 0);
+            assert_eq!(partial.alerts, 0);
+            let detail = db.repo_detail(1).unwrap();
+            assert_eq!(detail.latest_scan.as_ref().unwrap().id, run);
+            let retained = detail.findings.first().unwrap();
+            assert_eq!(retained.state, RepoFindingState::Open);
+            assert!(retained.match_evidence.as_ref().unwrap().requires_review());
+            assert!(retained.fix_version.is_none());
+        }
+        let (_, recovered) = save(None, false);
+        assert_eq!(recovered.resolved_findings, 1);
+        assert_eq!(
+            db.repo_detail(1).unwrap().findings[0].state,
+            RepoFindingState::Resolved
+        );
     }
 
     #[test]

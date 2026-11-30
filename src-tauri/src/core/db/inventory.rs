@@ -1,7 +1,7 @@
 use super::super::models::{
-    AdvisoryDetails, DependencyPage, DependencyQuery, NugetAdvisoryPreview, NugetAdvisoryReport,
-    NugetAdvisorySummary, NugetProject, NugetReferenceStatus, RemediationOpportunity, RepoOverview,
-    RepoOverviewMetadata,
+    AdvisoryDetails, DependencyCoverageReport, DependencyPage, DependencyQuery,
+    NugetAdvisoryPreview, NugetAdvisoryReport, NugetAdvisorySummary, NugetProject,
+    NugetReferenceStatus, RemediationOpportunity, RepoOverview, RepoOverviewMetadata,
 };
 use super::*;
 use rusqlite::types::Value;
@@ -19,7 +19,7 @@ const INVENTORY_RISKS: &str = r#"
    package_name name,package_version version,package_type,package_url,
    COUNT(*) finding_count,MAX(cvec_severity_rank(severity)) severity_rank,
    MAX(fix_version IS NOT NULL) fix_available
- FROM vulnerabilities WHERE repo_id=?1 AND scan_run_id=(SELECT id FROM latest) GROUP BY identity
+ FROM vulnerabilities WHERE repo_id=?1 AND scan_run_id=(SELECT id FROM latest) AND observed_in_scan=1 GROUP BY identity
 )
 "#;
 // Use the existing repo/PURL index to find represented findings. Only packages
@@ -85,6 +85,50 @@ pub(crate) struct ChatEvidenceReader<'a> {
 }
 
 impl Database {
+    pub(crate) fn save_repository_build_graph(
+        &self,
+        repo_id: i64,
+        graph: &crate::core::scanner::build_graph::BuildGraph,
+    ) -> Result<(), Error> {
+        let json = serde_json::to_string(graph)?;
+        let changed = self.connect()?.execute(
+            "INSERT INTO repository_build_graphs (repo_id, revision, graph_json)
+             SELECT id, ?2, ?3 FROM repos WHERE id=?1 AND is_active=1
+             ON CONFLICT(repo_id) DO UPDATE SET revision=excluded.revision, graph_json=excluded.graph_json",
+            params![repo_id, graph.revision, json],
+        )?;
+        if changed == 0 {
+            return Err(Error::App("The repository is unavailable.".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn repository_build_graph(
+        &self,
+        repo_id: i64,
+    ) -> Result<Option<crate::core::scanner::build_graph::BuildGraph>, Error> {
+        let json: Option<String> = self
+            .connect()?
+            .query_row(
+                "SELECT g.graph_json FROM repository_build_graphs g JOIN repos r ON r.id=g.repo_id
+             WHERE g.repo_id=?1 AND r.is_active=1",
+                [repo_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.as_deref()
+            .map(crate::core::scanner::build_graph::BuildGraph::parse)
+            .transpose()
+    }
+
+    pub(crate) fn remove_repository_build_graph(&self, repo_id: i64) -> Result<(), Error> {
+        self.connect()?.execute(
+            "DELETE FROM repository_build_graphs WHERE repo_id=?1",
+            [repo_id],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn read_chat_evidence<T>(
         &self,
         repo_id: i64,
@@ -577,6 +621,20 @@ fn chat_finding_from_row(row: &Row<'_>) -> rusqlite::Result<RepoFinding> {
     })
 }
 
+pub(super) fn packages_for_run(
+    connection: &Connection,
+    repo_id: i64,
+    run_id: i64,
+) -> Result<Vec<RepoPackage>, Error> {
+    let mut statement = connection.prepare(&format!(
+        "{SELECTED_INVENTORY_RUN}{INVENTORY_RISKS}{INVENTORY_ROWS}
+         SELECT name,version,package_type,package_url,severity_rank,finding_count,fix_available
+         FROM inventory ORDER BY severity_rank DESC,finding_count DESC,name,version,id"
+    ))?;
+    let rows = statement.query_map(params![repo_id, run_id], |row| package_from_row(row, 0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 fn package_from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<RepoPackage> {
     Ok(RepoPackage {
         name: row.get(start)?,
@@ -787,6 +845,13 @@ impl Database {
         let tx = connection.transaction()?;
         let summary = self.active_repo_summary(&tx, repo_id)?;
         let scan_history = self.repo_scan_history(&tx, repo_id, HISTORY_LIMIT)?;
+        let build_graph_revision = tx
+            .query_row(
+                "SELECT revision FROM repository_build_graphs WHERE repo_id=?1",
+                [repo_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         let mut completed = scan_history
             .iter()
             .filter(|run| run.status == ScanRunStatus::Completed);
@@ -848,6 +913,7 @@ impl Database {
             overview: metadata,
             nuget_project_count,
             nuget_advisories,
+            build_graph_revision,
         })
     }
 
@@ -869,6 +935,27 @@ impl Database {
                 Error::App("NuGet project evidence from this scan is unavailable.".into())
             })?;
         Ok(serde_json::from_str(&json)?)
+    }
+
+    pub fn repo_project_coverage(
+        &self,
+        repo_id: i64,
+        scan_run_id: i64,
+    ) -> Result<Option<DependencyCoverageReport>, Error> {
+        let json: Option<String> = self
+            .connect()?
+            .query_row(
+                "SELECT s.project_coverage_json FROM scan_runs s JOIN repos r ON r.id=s.repo_id
+             WHERE s.repo_id=?1 AND s.id=?2 AND r.is_active=1 AND s.status='completed'",
+                params![repo_id, scan_run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::App("Project coverage from this scan is unavailable.".into()))?;
+        json.as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(Into::into)
     }
     pub fn dependency_page(
         &self,

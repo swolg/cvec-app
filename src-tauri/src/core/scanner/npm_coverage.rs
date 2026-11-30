@@ -5,10 +5,12 @@ use deno_semver::npm::{parse_npm_version, parse_npm_version_req};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::core::models::CoveredPackage;
 use crate::Error;
 
+use super::coverage::{CoverageAudit, TargetEvidence};
 use super::{
-    inputs::{is_project_input, ScanInputs, MAX_LOCKFILE_BYTES},
+    inputs::{is_project_input, CatalogedVersions, ScanInputs, MAX_LOCKFILE_BYTES},
     MAX_SUPPORTED_MANIFEST_BYTES,
 };
 
@@ -17,14 +19,13 @@ type PackageVersions = BTreeMap<String, BTreeSet<String>>;
 #[derive(Default)]
 pub(super) struct NpmCoverage {
     packages_by_root: BTreeMap<PathBuf, PackageVersions>,
-    unlocated_packages: PackageVersions,
+    pub(super) versions: CatalogedVersions,
 }
 
 impl NpmCoverage {
     pub(super) fn record(&mut self, name: &str, version: &str, component: &Value) {
-        let mut has_location = false;
+        self.versions.record(name, version, component);
         for location in super::syft_locations(component) {
-            has_location = true;
             if let Some(root) = location
                 .get("value")
                 .and_then(Value::as_str)
@@ -38,38 +39,86 @@ impl NpmCoverage {
                     .insert(version.to_owned());
             }
         }
-        // Older CycloneDX exporters omit Syft's source locations.
-        if !has_location {
-            self.unlocated_packages
-                .entry(name.to_owned())
-                .or_default()
-                .insert(version.to_owned());
-        }
     }
 
-    pub(super) fn verify(&self, inputs: &ScanInputs) -> Result<Vec<String>, Error> {
-        let pnpm = read_pnpm_resolutions(inputs)?;
+    pub(super) fn verify(&self, inputs: &ScanInputs, audit: &mut CoverageAudit) -> Vec<String> {
         let mut warnings = Vec::new();
+        let pnpm = read_pnpm_resolutions(inputs, audit, &mut warnings);
         for manifest_path in inputs.paths().filter(|path| {
             is_project_input(path) && path.file_name().is_some_and(|name| name == "package.json")
         }) {
-            let contents = inputs.read_text(manifest_path, MAX_SUPPORTED_MANIFEST_BYTES)?;
-            let manifest: Value = serde_json::from_str(contents.trim_start_matches('\u{feff}'))
-                .map_err(|_| inventory_gap(manifest_path))?;
+            if audit.has_project(manifest_path, "JavaScript") {
+                continue;
+            }
+            let manifest = inputs
+                .read_text(manifest_path, MAX_SUPPORTED_MANIFEST_BYTES)
+                .ok()
+                .and_then(|contents| {
+                    serde_json::from_str::<Value>(contents.trim_start_matches('\u{feff}')).ok()
+                });
+            let Some(manifest) = manifest else {
+                audit.record(
+                    manifest_path,
+                    "JavaScript",
+                    "Runtime",
+                    TargetEvidence::Unverified(
+                        Some(manifest_path),
+                        "package.json could not be read as a project manifest.",
+                    ),
+                );
+                continue;
+            };
             let directory = manifest_path.parent().unwrap_or_else(|| Path::new(""));
             let resolution = directory.ancestors().find_map(|parent| {
-                let lock = pnpm.get(parent)?;
+                if manifest["packageManager"]
+                    .as_str()
+                    .is_some_and(|manager| !manager.starts_with("pnpm@"))
+                {
+                    return None;
+                }
+                let (lock, workspace) = pnpm.get(parent)?;
                 let importer = directory.strip_prefix(parent).ok()?;
+                if parent != directory
+                    && !workspace
+                        .as_ref()
+                        .is_some_and(|workspace| workspace.contains(importer))
+                {
+                    return None;
+                }
                 let importer = if importer.as_os_str().is_empty() {
                     ".".to_owned()
                 } else {
                     importer.to_str()?.replace('\\', "/")
                 };
-                Some((lock, importer))
+                lock.importers
+                    .contains_key(&importer)
+                    .then_some((lock, importer, parent))
             });
+            if let Some((lock, importer, root)) = &resolution {
+                if lock.lockfile_version.as_deref() == Some("9.0") {
+                    let source = root.join("pnpm-lock.yaml");
+                    for field in ["dependencies", "optionalDependencies", "devDependencies"] {
+                        let Some(evidence) =
+                            lock.audit_group(&manifest, importer, field, &source, &self.versions)
+                        else {
+                            continue;
+                        };
+                        if matches!(evidence, TargetEvidence::Conflicting(..)) {
+                            audit.rejected_sources.insert(source.clone());
+                        }
+                        audit.record(
+                            manifest_path,
+                            "JavaScript",
+                            pnpm_group_label(field),
+                            evidence,
+                        );
+                    }
+                    continue;
+                }
+            }
             let missing = |name, specification| {
                 let effective = match &resolution {
-                    Some((lock, importer)) => {
+                    Some((lock, importer, _)) => {
                         lock.effective_specifier(importer, &manifest, name, specification)
                     }
                     None => Some(specification),
@@ -95,32 +144,74 @@ impl NpmCoverage {
                         })
                     })
                 };
-                !covers(&self.unlocated_packages)
-                    && !directory
-                        .ancestors()
-                        .any(|ancestor| self.packages_by_root.get(ancestor).is_some_and(covers))
+                let source = resolution.as_ref().map_or(directory, |(_, _, root)| root);
+                !self.packages_by_root.get(source).is_some_and(covers)
             };
-            if required_dependencies(&manifest, "dependencies")
-                .any(|(name, specification)| missing(name, specification))
-            {
-                return Err(inventory_gap(manifest_path));
-            }
-            if required_dependencies(&manifest, "devDependencies")
+            let production_missing = required_dependencies(&manifest, "dependencies")
+                .any(|(name, specification)| missing(name, specification));
+            let development_missing = required_dependencies(&manifest, "devDependencies")
                 .filter(|(name, _)| {
                     manifest
                         .get("dependencies")
                         .and_then(|dependencies| dependencies.get(name))
                         .is_none()
                 })
-                .any(|(name, specification)| missing(name, specification))
-            {
-                warnings.push(format!(
-                    "Could not verify all JavaScript development dependencies in {}",
-                    manifest_path.display()
-                ));
+                .any(|(name, specification)| missing(name, specification));
+            if production_missing {
+                audit.warn_resolution(
+                    manifest_path,
+                    "JavaScript",
+                    Some("Runtime"),
+                    inventory_gap(manifest_path).to_string(),
+                );
+            }
+            if development_missing {
+                audit.warn_resolution(
+                    manifest_path,
+                    "JavaScript",
+                    Some("Development"),
+                    format!(
+                        "Could not verify all JavaScript development dependencies in {}",
+                        manifest_path.display()
+                    ),
+                );
+            }
+            let has_dependencies = |fields: &[&str]| {
+                fields.iter().any(|field| {
+                    manifest[*field]
+                        .as_object()
+                        .is_some_and(|entries| !entries.is_empty())
+                })
+            };
+            for (target, has_dependencies, missing) in [
+                (
+                    "Runtime",
+                    has_dependencies(&["dependencies", "optionalDependencies", "peerDependencies"]),
+                    production_missing,
+                ),
+                (
+                    "Development",
+                    has_dependencies(&["devDependencies"]),
+                    development_missing,
+                ),
+            ] {
+                if target == "Development" && !has_dependencies {
+                    continue;
+                }
+                let evidence = if missing {
+                    TargetEvidence::Missing("This project has declared dependencies without a matching local resolution.")
+                } else if has_dependencies {
+                    TargetEvidence::Unverified(None, "The observed package versions could not establish the full dependency graph for this project.")
+                } else {
+                    TargetEvidence::Verified {
+                        source: manifest_path,
+                        packages: BTreeSet::new(),
+                    }
+                };
+                audit.record(manifest_path, "JavaScript", target, evidence);
             }
         }
-        Ok(warnings)
+        warnings
     }
 }
 
@@ -170,7 +261,10 @@ fn required_dependencies<'a>(
         })
 }
 
-fn registry_dependency<'a>(name: &'a str, specification: &'a str) -> Option<(&'a str, &'a str)> {
+pub(super) fn registry_dependency<'a>(
+    name: &'a str,
+    specification: &'a str,
+) -> Option<(&'a str, &'a str)> {
     if ["file:", "link:", "portal:", "workspace:"]
         .iter()
         .any(|protocol| specification.starts_with(protocol))
@@ -189,6 +283,7 @@ fn registry_dependency<'a>(name: &'a str, specification: &'a str) -> Option<(&'a
 
 #[derive(Deserialize, Default)]
 struct PnpmWorkspace {
+    packages: Option<Vec<String>>,
     overrides: Option<PackageSpecifiers>,
     #[serde(default)]
     catalog: PackageSpecifiers,
@@ -196,28 +291,204 @@ struct PnpmWorkspace {
     catalogs: BTreeMap<String, PackageSpecifiers>,
 }
 
+impl PnpmWorkspace {
+    fn contains(&self, member: &Path) -> bool {
+        let Some(patterns) = &self.packages else {
+            return true;
+        };
+        if patterns
+            .iter()
+            .any(|pattern| pattern.contains(['{', '}', '(', ')']))
+        {
+            return false;
+        }
+        let matches = |pattern: &str| {
+            glob::Pattern::new(pattern.trim_start_matches("./").trim_end_matches('/')).is_ok_and(
+                |pattern| {
+                    pattern.matches_path_with(
+                        member,
+                        glob::MatchOptions {
+                            require_literal_separator: true,
+                            ..glob::MatchOptions::new()
+                        },
+                    )
+                },
+            )
+        };
+        patterns
+            .iter()
+            .any(|pattern| !pattern.starts_with('!') && matches(pattern))
+            && !patterns
+                .iter()
+                .filter_map(|pattern| pattern.strip_prefix('!'))
+                .any(matches)
+    }
+}
+
 type PackageSpecifiers = BTreeMap<String, String>;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PnpmLock {
+    lockfile_version: Option<String>,
     #[serde(default)]
     overrides: BTreeMap<String, String>,
     #[serde(default)]
     importers: BTreeMap<String, PnpmImporter>,
+    #[serde(default)]
+    snapshots: BTreeMap<String, PnpmSnapshot>,
 }
 
 #[derive(Deserialize)]
 struct PnpmImporter {
     #[serde(default)]
     dependencies: BTreeMap<String, PnpmDependency>,
+    #[serde(default, rename = "devDependencies")]
+    dev_dependencies: BTreeMap<String, PnpmDependency>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: BTreeMap<String, PnpmDependency>,
 }
 
 #[derive(Deserialize)]
 struct PnpmDependency {
     specifier: String,
+    version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PnpmSnapshot {
+    #[serde(default)]
+    dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    optional_dependencies: BTreeMap<String, String>,
+}
+
+fn pnpm_group_label(field: &str) -> &str {
+    match field {
+        "dependencies" => "Runtime",
+        "optionalDependencies" => "Optional dependencies",
+        _ => "Development",
+    }
 }
 
 impl PnpmLock {
+    fn audit_group<'a>(
+        &self,
+        manifest: &Value,
+        importer: &str,
+        field: &str,
+        source: &'a Path,
+        catalog: &CatalogedVersions,
+    ) -> Option<TargetEvidence<'a>> {
+        let importer_node = self.importers.get(importer)?;
+        let locked = match field {
+            "dependencies" => &importer_node.dependencies,
+            "optionalDependencies" => &importer_node.optional_dependencies,
+            _ => &importer_node.dev_dependencies,
+        };
+        let declared = manifest[field].as_object();
+        if field != "dependencies"
+            && locked.is_empty()
+            && declared.is_none_or(|group| group.is_empty())
+        {
+            return None;
+        }
+        let unverified = || {
+            TargetEvidence::Unverified(
+                Some(source),
+                "The pnpm importer uses resolution details that require its package-manager graph.",
+            )
+        };
+        let conflict = || {
+            TargetEvidence::Conflicting(
+                source,
+                "The pnpm lock importer differs from the current manifest or configured overrides.",
+            )
+        };
+        if manifest["peerDependencies"]
+            .as_object()
+            .is_some_and(|peers| !peers.is_empty())
+        {
+            return Some(unverified());
+        }
+        if locked
+            .keys()
+            .any(|name| !declared.is_some_and(|entries| entries.contains_key(name)))
+        {
+            return Some(conflict());
+        }
+        let mut pending = Vec::new();
+        for (name, raw) in declared.into_iter().flatten() {
+            let Some(declared) = raw.as_str() else {
+                return Some(unverified());
+            };
+            if declared.starts_with("catalog:") {
+                return Some(unverified());
+            }
+            let expected = if field == "dependencies" {
+                self.effective_specifier(importer, manifest, name, declared)
+            } else {
+                Some(declared)
+            };
+            let Some(expected) = expected else { continue };
+            let Some(resolved) = locked.get(name) else {
+                return Some(conflict());
+            };
+            if expected != resolved.specifier {
+                return Some(conflict());
+            }
+            let Some(reference) = resolved.version.as_deref() else {
+                return Some(unverified());
+            };
+            let Some((identity, specification)) = registry_dependency(name, expected) else {
+                return Some(unverified());
+            };
+            let Some((name, version, _)) = pnpm_package_ref(identity, reference) else {
+                return Some(unverified());
+            };
+            if name != identity
+                || parse_npm_version_req(specification)
+                    .ok()
+                    .and_then(|req| req.range().cloned())
+                    .is_some_and(|range| {
+                        !parse_npm_version(version).is_ok_and(|version| range.satisfies(&version))
+                    })
+            {
+                return Some(conflict());
+            }
+            pending.push((identity, reference));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut packages = BTreeSet::new();
+        while let Some((key, reference)) = pending.pop() {
+            let Some((name, version, snapshot)) = pnpm_package_ref(key, reference) else {
+                return Some(unverified());
+            };
+            if !seen.insert(snapshot.clone()) {
+                continue;
+            }
+            if !catalog.covers(source, name, version) || seen.len() > 50_000 {
+                return Some(unverified());
+            }
+            let Some(node) = self.snapshots.get(&snapshot) else {
+                return Some(unverified());
+            };
+            packages.insert(CoveredPackage {
+                name: name.to_owned(),
+                version: version.to_owned(),
+            });
+            pending.extend(
+                node.dependencies
+                    .iter()
+                    .chain(&node.optional_dependencies)
+                    .map(|(name, reference)| (name.as_str(), reference.as_str())),
+            );
+        }
+        Some(TargetEvidence::Verified { source, packages })
+    }
+
     fn effective_specifier<'a>(
         &'a self,
         importer: &str,
@@ -263,6 +534,18 @@ impl PnpmLock {
     }
 }
 
+fn pnpm_package_ref<'a>(name: &'a str, reference: &'a str) -> Option<(&'a str, &'a str, String)> {
+    let pin = reference.split('(').next()?;
+    if parse_npm_version(pin).is_ok() {
+        return Some((name, pin, format!("{name}@{reference}")));
+    }
+    let (name, version) = pin.rsplit_once('@')?;
+    if name.is_empty() || parse_npm_version(version).is_err() {
+        return None;
+    }
+    Some((name, version, reference.to_owned()))
+}
+
 fn pnpm_parent_selector(selector: &str) -> Option<(&str, &str)> {
     // A '>' after '@', a space or '|' belongs to a version range.
     let (delimiter, _) = selector.match_indices('>').find(|(index, _)| {
@@ -287,7 +570,13 @@ fn selector_applies(selector: &str, name: &str, declared: &str) -> bool {
         })
 }
 
-fn read_pnpm_resolutions(inputs: &ScanInputs) -> Result<BTreeMap<PathBuf, PnpmLock>, Error> {
+type PnpmResolutions = BTreeMap<PathBuf, (PnpmLock, Option<PnpmWorkspace>)>;
+
+fn read_pnpm_resolutions(
+    inputs: &ScanInputs,
+    audit: &mut CoverageAudit,
+    warnings: &mut Vec<String>,
+) -> PnpmResolutions {
     let mut resolutions = BTreeMap::new();
     for path in inputs.paths().filter(|path| {
         is_project_input(path)
@@ -296,23 +585,51 @@ fn read_pnpm_resolutions(inputs: &ScanInputs) -> Result<BTreeMap<PathBuf, PnpmLo
                 .is_some_and(|name| name == "pnpm-lock.yaml")
     }) {
         let root = path.parent().unwrap_or_else(|| Path::new(""));
-        let Some(configured) = pnpm_overrides(inputs, root)? else {
-            continue;
-        };
-        if configured.is_empty() {
-            continue;
+        match read_pnpm_resolution(inputs, root, path) {
+            Ok(Some(resolution)) => {
+                resolutions.insert(root.to_path_buf(), resolution);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warnings.push(error.to_string());
+                audit.rejected_sources.insert(path.to_path_buf());
+            }
         }
-        let lock: PnpmLock = serde_saphyr::from_str(&inputs.read_text(path, MAX_LOCKFILE_BYTES)?)
-            .map_err(|_| inventory_gap(path))?;
-        if lock.overrides != configured {
-            return Err(inventory_gap(path));
-        }
-        resolutions.insert(root.to_path_buf(), lock);
     }
-    Ok(resolutions)
+    resolutions
 }
 
-fn pnpm_overrides(inputs: &ScanInputs, root: &Path) -> Result<Option<PackageSpecifiers>, Error> {
+fn read_pnpm_resolution(
+    inputs: &ScanInputs,
+    root: &Path,
+    path: &Path,
+) -> Result<Option<(PnpmLock, Option<PnpmWorkspace>)>, Error> {
+    let workspace_path = root.join("pnpm-workspace.yaml");
+    let workspace = if inputs.includes(&workspace_path) {
+        serde_saphyr::from_str::<Option<PnpmWorkspace>>(
+            &inputs.read_text(&workspace_path, MAX_SUPPORTED_MANIFEST_BYTES)?,
+        )
+        .map_err(|_| inventory_gap(&workspace_path))?
+    } else {
+        None
+    };
+    let configured = pnpm_overrides(inputs, root, workspace.as_ref())?;
+    let lock: PnpmLock = serde_saphyr::from_str(&inputs.read_text(path, MAX_LOCKFILE_BYTES)?)
+        .map_err(|_| inventory_gap(path))?;
+    if configured
+        .as_ref()
+        .is_some_and(|expected| &lock.overrides != expected)
+    {
+        return Err(inventory_gap(path));
+    }
+    Ok((configured.is_some() || lock.overrides.is_empty()).then_some((lock, workspace)))
+}
+
+fn pnpm_overrides(
+    inputs: &ScanInputs,
+    root: &Path,
+    workspace: Option<&PnpmWorkspace>,
+) -> Result<Option<PackageSpecifiers>, Error> {
     let manifest_path = root.join("package.json");
     let manifest: Value = if inputs.includes(&manifest_path) {
         let contents = inputs.read_text(&manifest_path, MAX_SUPPORTED_MANIFEST_BYTES)?;
@@ -322,14 +639,8 @@ fn pnpm_overrides(inputs: &ScanInputs, root: &Path) -> Result<Option<PackageSpec
         Value::Null
     };
     let workspace_path = root.join("pnpm-workspace.yaml");
-    let workspace: PnpmWorkspace = if inputs.includes(&workspace_path) {
-        let contents = inputs.read_text(&workspace_path, MAX_SUPPORTED_MANIFEST_BYTES)?;
-        serde_saphyr::from_str::<Option<PnpmWorkspace>>(&contents)
-            .map_err(|_| inventory_gap(&workspace_path))?
-            .unwrap_or_default()
-    } else {
-        PnpmWorkspace::default()
-    };
+    let fallback = PnpmWorkspace::default();
+    let workspace = workspace.unwrap_or(&fallback);
     // pnpm's legacy package.json settings take precedence when present.
     let legacy = manifest
         .pointer("/pnpm/overrides")
@@ -337,7 +648,7 @@ fn pnpm_overrides(inputs: &ScanInputs, root: &Path) -> Result<Option<PackageSpec
         .map(serde_json::from_value::<PackageSpecifiers>)
         .transpose()
         .map_err(|_| inventory_gap(&manifest_path))?;
-    let Some(mut overrides) = legacy.or(workspace.overrides) else {
+    let Some(mut overrides) = legacy.or_else(|| workspace.overrides.clone()) else {
         return Ok(None);
     };
     for (selector, specification) in &mut overrides {
@@ -370,7 +681,7 @@ fn pnpm_overrides(inputs: &ScanInputs, root: &Path) -> Result<Option<PackageSpec
     Ok(Some(overrides))
 }
 
-fn inventory_gap(manifest: &Path) -> Error {
+pub(super) fn inventory_gap(manifest: &Path) -> Error {
     Error::Scanner(format!(
         "Incomplete npm inventory: could not verify the dependencies in {}. Make sure the lockfile or installed dependencies match the manifest, then retry.",
         manifest.display()

@@ -128,6 +128,65 @@ pub async fn list_repository_nuget_projects(
 }
 
 #[tauri::command]
+pub async fn get_repository_project_coverage(
+    state: State<'_, SharedState>,
+    repo_id: i64,
+    scan_run_id: i64,
+) -> Result<Option<crate::core::models::DependencyCoverageReport>, String> {
+    let db = state.0.db.clone();
+    crate::runtime::run(move || {
+        db.repo_project_coverage(repo_id, scan_run_id)
+            .map_err(|error| error.to_string())
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn import_repository_build_graph(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    repo_id: i64,
+) -> Result<Option<String>, String> {
+    let db = state.0.db.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a trusted package-manager build graph")
+        .add_filter("Dependency graph", &["json"])
+        .pick_file(move |selection| {
+            let _ = sender.send(selection.map(|path| path.into_path()));
+        });
+    let Some(path) = receiver
+        .await
+        .map_err(|_| "Build graph selection was interrupted".to_owned())?
+    else {
+        return Ok(None);
+    };
+    let path = path.map_err(|error| error.to_string())?;
+    crate::runtime::run_io(move || -> Result<Option<String>, Error> {
+        let graph = scanner::build_graph::BuildGraph::read(&path)?;
+        db.save_repository_build_graph(repo_id, &graph)?;
+        Ok(Some(graph.revision))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn remove_repository_build_graph(
+    state: State<'_, SharedState>,
+    repo_id: i64,
+) -> Result<(), String> {
+    let db = state.0.db.clone();
+    crate::runtime::run(move || {
+        db.remove_repository_build_graph(repo_id)
+            .map_err(|error| error.to_string())
+    })
+    .await?
+}
+
+#[tauri::command]
 pub async fn list_repository_assets(
     state: State<'_, SharedState>,
     repo_id: i64,
@@ -1267,14 +1326,27 @@ async fn scan_prepared_repository_inner(
     prepared: PreparedScanRoot,
 ) -> Result<bool, Error> {
     let cache_dir = shared.grype_db_cache_dir();
-    let output = scanner::scan_repository_with_progress(
+    let db = shared.0.db.clone();
+    let repo_id = repo.id;
+    let graph = crate::runtime::run(move || db.repository_build_graph(repo_id))
+        .await
+        .map_err(Error::App)??;
+    let source = prepared.source_snapshot();
+    let outdated_graph = graph.as_ref().is_some_and(|graph| !graph.matches(&source));
+    let mut output = scanner::scan_repository_with_build_graph(
         prepared.path(),
         Some(cache_dir.as_path()),
+        graph.filter(|graph| graph.matches(&source)),
         |stage| {
             update_scan_activity(app, shared, |activity| activity.stage = stage);
         },
     )
     .await?;
+    if outdated_graph {
+        if let Some(evidence) = output.evidence.as_mut() {
+            evidence.record_coverage_warnings(["The imported build graph is for a different Git revision or the local checkout has changed.".into()]);
+        }
+    }
 
     update_scan_activity(app, shared, |activity| {
         activity.stage = ScanActivityStage::SavingResults

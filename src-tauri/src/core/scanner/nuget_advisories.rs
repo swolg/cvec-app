@@ -713,11 +713,14 @@ pub(super) fn assess_nuget_projects(
     let mut packages_to_lookup = BTreeSet::new();
     let mut has_declaration_checks = false;
     for entry in evaluated {
-        if entry.project.resolution_path.is_none() {
-            for declaration in &entry.project.declarations {
-                has_declaration_checks = true;
-                packages_to_lookup.insert(declaration.name.to_ascii_lowercase());
-            }
+        for declaration in entry
+            .project
+            .declarations
+            .iter()
+            .filter(|decl| entry.needs_declaration_check(decl))
+        {
+            has_declaration_checks = true;
+            packages_to_lookup.insert(declaration.name.to_ascii_lowercase());
         }
     }
     for finding in confirmed_findings
@@ -743,10 +746,12 @@ pub(super) fn assess_nuget_projects(
 
     // 1. Enrich direct declarations on resolved projects with resolved versions.
     for entry in evaluated {
-        if entry.project.resolution_path.is_none() {
-            continue;
-        }
-        for declaration in &entry.project.declarations {
+        for declaration in entry
+            .project
+            .declarations
+            .iter()
+            .filter(|decl| !entry.needs_declaration_check(decl))
+        {
             let pkg_lower = declaration.name.to_ascii_lowercase();
             let resolved_version = entry
                 .resolved_packages
@@ -794,9 +799,6 @@ pub(super) fn assess_nuget_projects(
         });
 
         for entry in evaluated {
-            let Some(resolution_path) = entry.project.resolution_path.as_ref() else {
-                continue;
-            };
             let Some(resolved_versions) = entry.resolved_packages.get(&pkg_lower) else {
                 continue;
             };
@@ -833,7 +835,11 @@ pub(super) fn assess_nuget_projects(
                     requirement_path: matching_decl.and_then(|decl| decl.requirement_path.clone()),
                     conditional: matching_decl.is_some_and(|decl| decl.conditional),
                     resolved_version: Some(resolved_ver.version.clone()),
-                    resolution_path: Some(resolution_path.clone()),
+                    resolution_path: if resolved_ver.imported {
+                        Some(super::build_graph::IMPORTED_SOURCE.into())
+                    } else {
+                        entry.project.resolution_path.clone()
+                    },
                     finding_fingerprint: Some(finding.fingerprint.clone()),
                     unevaluated_reason: None,
                 });
@@ -847,10 +853,12 @@ pub(super) fn assess_nuget_projects(
     let mut possible_declarations: BTreeSet<(String, String)> = BTreeSet::new();
 
     for entry in evaluated {
-        if entry.project.resolution_path.is_some() {
-            continue;
-        }
-        for declaration in &entry.project.declarations {
+        for declaration in entry
+            .project
+            .declarations
+            .iter()
+            .filter(|decl| entry.needs_declaration_check(decl))
+        {
             let key = declaration_identity(&entry.project.path, declaration);
             let pkg_lower = declaration.name.to_ascii_lowercase();
             if !advisory_check_available {
@@ -1182,7 +1190,12 @@ fn declaration_covers_version(
         Some(target) => resolved
             .target_framework
             .as_deref()
-            .is_some_and(|framework| framework.eq_ignore_ascii_case(target)),
+            .is_some_and(|framework| {
+                framework
+                    .split('/')
+                    .next()
+                    .is_some_and(|framework| framework.eq_ignore_ascii_case(target))
+            }),
         None => !declaration.conditional,
     };
     declaration.unevaluated_reason.is_none()
@@ -1893,6 +1906,7 @@ mod tests {
             resolution_path: None,
         };
         let evaluated = vec![EvaluatedNugetProject {
+            verified_imported_frameworks: BTreeSet::new(),
             project: project.clone(),
             resolved_packages: BTreeMap::new(),
         }];
@@ -2001,10 +2015,12 @@ mod tests {
             resolution_path: Some("src/Api/packages.lock.json".into()),
         };
         let resolved_eval = vec![EvaluatedNugetProject {
+            verified_imported_frameworks: BTreeSet::new(),
             project: resolved_project.clone(),
             resolved_packages: BTreeMap::from([(
                 "example.library".into(),
                 BTreeSet::from([ResolvedNugetVersion {
+                    imported: false,
                     version: "1.1.0".into(),
                     target_framework: Some("net8.0".into()),
                 }]),

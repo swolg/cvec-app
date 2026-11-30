@@ -21,11 +21,57 @@ CVEC scans a temporary local copy of the selected input. Build files and folders
 
 - **macOS first:** Targets macOS 12+; native testing has focused on Apple Silicon.
 - **Updating:** Quit CVEC from the menubar, [back up your app data](local-data.md#back-up-your-app-data), pull the latest `main`, and rebuild.
-- **Scanner coverage** includes resolved package versions, JavaScript development dependencies, and every severity reported by Grype. Rust checks development, build and target dependencies against `Cargo.lock`. Python checks development groups, optional extras and package versions in supported lockfiles. Repositories and Scan history show gaps in package coverage.
+- **Scanner coverage** shows the total number of cataloged packages and the verified dependency scopes in **Coverage**. Missing or conflicting resolution data leaves the affected scopes incomplete while other projects can still be scanned. Earlier findings remain open until a scan covers the projects and targets where they were observed. The Dependencies tab lists packages observed in the current scan. SwiftPM and CocoaPods projects require build evidence to verify their targets. Use build evidence for profiles or platforms that depend on package-manager evaluation.
+- **Bun coverage** uses text-based bun.lock files to verify registry packages and declared workspaces in the normal repository scan. Runtime and development scopes use the package versions selected for each workspace. Platform-specific packages, local archives without a pinned package version, and patches can require additional build evidence.
+- **npm** checks root overrides and requires a lockfile entry for each reachable dependency, including optional dependencies. An optional peer can be absent. Nested overrides require a resolved build graph.
+- **uv** checks workspace membership, the Python versions supported by all members, constraints, overrides and exclusions. For a direct HTTP(S) source in `tool.uv.sources`, the declared source, locked requirement and selected package must agree. Conditional sources, conditional overrides and dependencies or extras supplied by a build backend require build evidence.
+- **Cargo** checks Git references and workspace-root crates.io patches against the consuming lockfile. A local patch's manifest also has to agree with its locked dependencies. Explicit feature selection and source overrides in Cargo configuration require a resolved build graph.
 - **NuGet coverage** shows coverage gaps, declaration checks and .NET project manifests in the repository **Coverage** tab. For projects without a verified restore inventory, CVEC checks literal direct requirements against the local Grype database, including central versions and simple target framework conditions. Custom MSBuild imports and dynamic metadata may require a restore. **Review → Possible (Declared)** and the **Overview** findings switcher show possible matches with per-project evidence in the Finding Inspector. Confirmed findings and transitive NuGet dependencies require resolved versions from lockfiles, legacy `packages.config`, restore metadata (`dotnet restore` generates `obj/project.assets.json` locally), or scanned builds.
 - **Match evidence** in Review includes the package version, matching method, and location when available. Go binary scans use function symbols when the scanner can read them. Review flags CPE matches, declared version ranges without lockfile resolution, embedded workflows, JavaScript versions found only in a local installation, and matches based solely on Go module versions for verification before choosing a fix.
 - **Transitive Cargo exceptions:** A small set of Linux-only or unmaintained transitive Cargo notices have documented exceptions; see [dependency assurance](dependency-assurance.md).
 - **AI runtimes:** Analysis (read-only) and Fix workspaces have different requirements; see [runtime compatibility](fix-workspaces.md#runtime-compatibility). Live Grok Fix behavior is currently unverified beyond automated adapter tests.
+
+## Importing a resolved build graph
+
+Open **Coverage → Import build graph** and select a JSON export of the dependency graph from a trusted build. CVEC uses the import on the exact Git revision with the listed input files unchanged. On a local checkout, commit the source inputs before producing the graph and scan a clean checkout of that revision. CVEC evaluates the graph locally using its Grype advisory database.
+
+Use `version` 1, the full Git commit in `revision`, and repository-relative paths mapped to lowercase SHA-256 digests in `inputs`. Include each project file and the lockfiles and build configuration used by the resolver. Give every target the exact project, ecosystem and profile it represents. Reuse the target label from **Coverage** when supplying evidence for a listed target. For a dynamic project such as Gradle, provide one target for each resolved configuration you want to scan. Use the package-manager graph including its transitive edges, with versioned package URLs and unique package IDs within each target. `roots` contain the direct package IDs for that target.
+
+For each dynamic project, `expectedTargets` can specify the full list of targets from the build configuration or CI matrix. CVEC verifies each supplied graph and reports expected targets with missing evidence. If the expected list is unavailable, CVEC shows the verified targets and leaves the project's coverage incomplete.
+
+```json
+{
+  "version": 1,
+  "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "inputs": {
+    "build.gradle.kts": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "expectedTargets": [
+    {
+      "project": "build.gradle.kts",
+      "ecosystem": "Gradle",
+      "targets": ["runtimeClasspath", "testRuntimeClasspath"]
+    }
+  ],
+  "targets": [
+    {
+      "project": "build.gradle.kts",
+      "ecosystem": "Gradle",
+      "target": "runtimeClasspath",
+      "roots": ["example"],
+      "packages": [
+        {
+          "id": "example",
+          "purl": "pkg:maven/example.fixture/example@1.0.0",
+          "dependencies": []
+        }
+      ]
+    }
+  ]
+}
+```
+
+This example verifies `runtimeClasspath` and reports `testRuntimeClasspath` as missing. Replace the illustrative revision, digest, and package graph with values from your build. A finding observed in an imported target requires a current graph for that target while the project exists. Importing a new graph replaces the saved import for that repository. Scan again to apply it or select **Remove import** to resume scanning with repository inputs alone. For a released binary or container, scan the build artifact or its associated SBOM under **Artifacts**.
 
 ## Feedback
 

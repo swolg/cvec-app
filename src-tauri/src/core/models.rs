@@ -751,6 +751,8 @@ pub struct RepoScanRun {
     pub evidence_complete: bool,
     #[serde(default)]
     pub coverage_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_coverage_complete: Option<bool>,
     pub open_medium: u32,
     pub open_high: u32,
     pub open_critical: u32,
@@ -785,6 +787,8 @@ pub struct RepoOverview {
     pub nuget_project_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nuget_advisories: Option<NugetAdvisorySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_graph_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -794,6 +798,55 @@ pub struct NugetProject {
     pub frameworks: Vec<String>,
     pub declarations: Vec<NugetDeclaration>,
     pub resolution_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyCoverageStatus {
+    Verified,
+    Missing,
+    Conflicting,
+    Unverified,
+    TargetListUnknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct CoveredPackage {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyTargetCoverage {
+    pub project_path: String,
+    pub ecosystem: String,
+    pub target: String,
+    pub status: DependencyCoverageStatus,
+    pub source_path: Option<String>,
+    pub reason: Option<String>,
+    pub package_count: u32,
+    pub packages: Vec<CoveredPackage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyCoverageReport {
+    pub total_targets: u32,
+    pub verified_targets: u32,
+    #[serde(default)]
+    pub projects_with_unknown_targets: u32,
+    pub truncated: bool,
+    pub targets: Vec<DependencyTargetCoverage>,
+}
+
+impl DependencyCoverageReport {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.projects_with_unknown_targets == 0
+            && self.total_targets > 0
+            && self.total_targets == self.verified_targets
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

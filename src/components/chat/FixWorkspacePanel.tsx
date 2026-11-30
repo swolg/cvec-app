@@ -276,9 +276,9 @@ export function FixWorkspacePanel({ repository, findingFingerprint: standaloneFi
   const incompleteRescan = incompleteInventoryReason(rescanFailed ? operationError.details : workspace?.status === "failed" ? workspace.activity : null);
   const scannerFailed = rescanFailed && !incompleteRescan && /database|\bgrype db\b|invalid db/i.test(operationError.details);
   const canUseChanges = Boolean(rescan && !scanFreshness && !rescanFailed && !busy && sourceAvailable
-    && !snapshot?.verificationWarning && !archived && workspace?.status === "ready" && rescan.notDetected !== null
+    && !snapshot?.verificationWarning && !archived && workspace?.status === "ready"
     && (!findingRequest || workspace.findingFingerprint === findingFingerprint)
-    && (!workspace.findingFingerprint || rescan.targetDetected === false));
+    && (workspace.findingFingerprint ? rescan.targetDetected === false : rescan.notDetected !== null));
   const noChecksLabel = archived ? "Restore the workspace to run checks."
     : !diff || snapshot?.verificationWarning ? "Checks are unavailable for this worktree."
     : "No supported npm or Cargo checks detected.";
@@ -437,7 +437,7 @@ export function FixWorkspacePanel({ repository, findingFingerprint: standaloneFi
               {rescan.notDetected !== null ? ` · ${rescan.notDetected} baseline findings not detected` : ""}
               {scanFreshness && scanFreshness !== "stale" ? ` · ${scanFreshness}` : ""}
             </p>
-            {rescan.notDetected === null ? <p className="text-sm text-ink-subtle">The recorded repository scan could not be compared with this worktree.</p> : null}
+            {rescan.notDetected === null ? <p className="text-sm text-ink-subtle">The worktree scan could not verify a comparison for all baseline findings.</p> : null}
             {!scanFreshness && !rescanFailed && rescan.targetDetected != null ? <p className="text-sm text-ink">
               {rescan.targetDetected ? "The selected advisory is still detected for this package." : "The selected advisory was not detected in this worktree scan."}
             </p> : null}
