@@ -1335,6 +1335,7 @@ async fn scan_prepared_repository_inner(
     let outdated_graph = graph.as_ref().is_some_and(|graph| !graph.matches(&source));
     let mut output = scanner::scan_repository_with_build_graph(
         prepared.path(),
+        repo.source_type,
         Some(cache_dir.as_path()),
         graph.filter(|graph| graph.matches(&source)),
         |stage| {

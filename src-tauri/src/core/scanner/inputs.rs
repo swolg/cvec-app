@@ -25,11 +25,13 @@ pub(super) struct ScanInputs {
     root: PathBuf,
     files: BTreeMap<PathBuf, InputFingerprint>,
     uncataloged_locks: BTreeMap<PathBuf, Option<InputFingerprint>>,
+    non_projects: BTreeSet<PathBuf>,
+    staging_inputs: BTreeMap<PathBuf, InputFingerprint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct InputFingerprint {
-    digest: [u8; 32],
+pub(super) struct InputFingerprint {
+    pub(super) digest: [u8; 32],
     modified: Option<SystemTime>,
 }
 
@@ -61,10 +63,20 @@ impl ScanInputs {
         Self::capture_with_build_inputs(root, report, &BTreeSet::new())
     }
 
+    #[cfg(test)]
     pub(super) fn capture_with_build_inputs(
         root: &Path,
         report: &[u8],
         build_inputs: &BTreeSet<PathBuf>,
+    ) -> Result<Self, Error> {
+        Self::capture_source(root, report, build_inputs, false)
+    }
+
+    pub(super) fn capture_source(
+        root: &Path,
+        report: &[u8],
+        build_inputs: &BTreeSet<PathBuf>,
+        local_checkout: bool,
     ) -> Result<Self, Error> {
         let report: SyftFileList = serde_json::from_slice(report).map_err(|_| {
             incomplete("Syft did not return a valid file list for this repository.")
@@ -72,6 +84,7 @@ impl ScanInputs {
         let root = root.canonicalize()?;
         let mut files = BTreeMap::new();
         let mut uncataloged_locks = BTreeMap::new();
+        let mut available = BTreeSet::new();
         for file in report.files {
             if !matches!(
                 file.metadata.file_type.as_str(),
@@ -86,6 +99,9 @@ impl ScanInputs {
                 .unwrap_or(&file.location.path);
             let scan_input = is_scan_input(path);
             let path = Path::new(path);
+            if local_checkout && is_project_input(path) {
+                available.insert(path.to_path_buf());
+            }
             let required = scan_input || build_inputs.contains(path);
             let possible_lock = !required && is_project_input(path) && candidate_lock(path);
             if possible_lock {
@@ -101,15 +117,23 @@ impl ScanInputs {
                 }
             }
         }
-        Ok(Self {
+        let mut inputs = Self {
             root,
             files,
             uncataloged_locks,
-        })
+            non_projects: BTreeSet::new(),
+            staging_inputs: BTreeMap::new(),
+        };
+        (inputs.non_projects, inputs.staging_inputs) =
+            super::project_input::classify(&inputs, &available, build_inputs);
+        Ok(inputs)
     }
 
     pub(super) fn same_selected_inputs(&self, current: &Self) -> bool {
-        self.root == current.root && self.files == current.files
+        self.root == current.root
+            && self.files == current.files
+            && self.non_projects == current.non_projects
+            && self.staging_inputs == current.staging_inputs
     }
 
     pub(super) fn needs_lock_catalog(&self, current: &Self) -> bool {
@@ -151,6 +175,14 @@ impl ScanInputs {
 
     pub(super) fn includes(&self, path: &Path) -> bool {
         self.files.contains_key(path)
+    }
+
+    pub(super) fn is_project(&self, path: &Path) -> bool {
+        is_project_input(path) && !self.non_projects.contains(path)
+    }
+
+    pub(super) fn reclassified_projects(&self) -> impl Iterator<Item = &Path> {
+        self.non_projects.iter().map(PathBuf::as_path)
     }
 
     pub(super) fn root(&self) -> &Path {
@@ -197,7 +229,17 @@ fn is_scan_input(path: &str) -> bool {
     crate::core::github::is_known_dependency_input(path)
         || matches!(
             path.rsplit('/').next(),
-            Some("bun.lock" | "bun.lockb" | "METADATA" | "PKG-INFO" | ".npmrc" | ".yarnrc.yml")
+            Some(
+                "bun.lock"
+                    | "bun.lockb"
+                    | "METADATA"
+                    | "PKG-INFO"
+                    | ".npmrc"
+                    | ".yarnrc"
+                    | ".yarnrc.yml"
+                    | "bunfig.toml"
+                    | ".pnpmfile.cjs"
+            )
         )
 }
 
@@ -207,11 +249,15 @@ fn candidate_lock(path: &Path) -> bool {
         .is_some_and(crate::core::project_files::lockfile_name)
 }
 
-fn fingerprint(root: &Path, relative: &Path, possible_lock: bool) -> io::Result<InputFingerprint> {
+pub(super) fn fingerprint(
+    root: &Path,
+    relative: &Path,
+    bounded: bool,
+) -> io::Result<InputFingerprint> {
     let mut file = open_input(root, relative)?;
-    if possible_lock && file.metadata()?.len() > MAX_LOCKFILE_BYTES {
+    if bounded && file.metadata()?.len() > MAX_LOCKFILE_BYTES {
         return Err(io::Error::other(
-            "Unrecognized lockfile exceeds the supported size",
+            "Optional scan input exceeds the supported size",
         ));
     }
     let modified = file.metadata()?.modified().ok();

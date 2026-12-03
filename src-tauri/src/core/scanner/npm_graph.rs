@@ -6,7 +6,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::coverage::{CoverageAudit, TargetEvidence};
-use super::inputs::{is_project_input, CatalogedVersions, ScanInputs, MAX_LOCKFILE_BYTES};
+use super::inputs::{CatalogedVersions, ScanInputs, MAX_LOCKFILE_BYTES};
+use super::javascript::{Manager, Projects};
 use super::npm_coverage::registry_dependency;
 use super::MAX_SUPPORTED_MANIFEST_BYTES;
 use crate::core::models::CoveredPackage;
@@ -52,7 +53,6 @@ struct LockedNode {
 struct Manifest {
     name: Option<String>,
     version: Option<String>,
-    package_manager: Option<String>,
     #[serde(default)]
     dependencies: Declarations,
     #[serde(default)]
@@ -84,50 +84,79 @@ const MISSING_EDGE: GraphError = GraphError::Unverified(
 const COMPLEX_OVERRIDE: GraphError =
     GraphError::Unverified("This npm override needs the package manager's resolved build graph.");
 
+const MAX_OVERRIDE_DEPTH: usize = 32;
+const MAX_OVERRIDE_RULES: usize = 4096;
+
+#[derive(Default)]
 struct OverrideRule<'a> {
+    key: &'a str,
+    name: &'a str,
     selector: Option<deno_semver::VersionReq>,
     replacement: Option<&'a str>,
+    parent: Option<usize>,
+    children: Vec<usize>,
 }
 
-type Overrides<'a> = BTreeMap<&'a str, Vec<OverrideRule<'a>>>;
+struct Overrides<'a>(Vec<OverrideRule<'a>>);
 
 impl Manifest {
     fn root_overrides(&self) -> Result<Overrides<'_>, GraphError> {
-        let mut rules = Overrides::new();
-        let Some(config) = &self.overrides else {
-            return Ok(rules);
-        };
+        let mut rules = Overrides(vec![OverrideRule::default()]);
+        if let Some(config) = &self.overrides {
+            rules.add_children(self, config, 0, 0)?;
+        }
+        Ok(rules)
+    }
+}
+
+impl<'a> Overrides<'a> {
+    fn add_children(
+        &mut self,
+        manifest: &'a Manifest,
+        config: &'a Value,
+        parent: usize,
+        depth: usize,
+    ) -> Result<(), GraphError> {
+        if depth > MAX_OVERRIDE_DEPTH {
+            return Err(COMPLEX_OVERRIDE);
+        }
         for (key, value) in config.as_object().ok_or(COMPLEX_OVERRIDE)? {
-            let (name, selector) = key
+            if key == "." && parent != 0 {
+                continue;
+            }
+            if self.0.len() >= MAX_OVERRIDE_RULES {
+                return Err(COMPLEX_OVERRIDE);
+            }
+            let (name, specifier) = key
                 .rsplit_once('@')
                 .filter(|(name, _)| !name.is_empty())
-                .map_or((key.as_str(), None), |(name, spec)| (name, Some(spec)));
+                .map_or((key.as_str(), "*"), |(name, spec)| (name, spec));
             if !valid_package_name(name) {
                 return Err(COMPLEX_OVERRIDE);
             }
-            let selector = selector
-                .filter(|spec| *spec != "*")
-                .map(parse_npm_version_req)
-                .transpose()
-                .map_err(|_| COMPLEX_OVERRIDE)?;
-            if selector.as_ref().is_some_and(|req| req.range().is_none()) {
-                return Err(COMPLEX_OVERRIDE);
-            }
+            let selector = if specifier == "*" {
+                None
+            } else {
+                let selector = parse_npm_version_req(specifier).map_err(|_| COMPLEX_OVERRIDE)?;
+                if selector.range().is_none() {
+                    return Err(COMPLEX_OVERRIDE);
+                }
+                Some(selector)
+            };
             let raw = match value {
-                Value::String(spec) => spec,
-                Value::Object(nested) if nested.len() == 1 => nested
+                Value::String(spec) => spec.as_str(),
+                Value::Object(nested) => nested
                     .get(".")
-                    .and_then(Value::as_str)
-                    .ok_or(COMPLEX_OVERRIDE)?,
+                    .map_or(Ok(specifier), |dot| dot.as_str().ok_or(COMPLEX_OVERRIDE))?,
                 _ => return Err(COMPLEX_OVERRIDE),
             };
             let replacement = if let Some(reference) = raw.strip_prefix('$') {
                 Some(
                     [
-                        &self.dev_dependencies,
-                        &self.optional_dependencies,
-                        &self.dependencies,
-                        &self.peer_dependencies,
+                        &manifest.dev_dependencies,
+                        &manifest.optional_dependencies,
+                        &manifest.dependencies,
+                        &manifest.peer_dependencies,
                     ]
                     .into_iter()
                     .find_map(|group| group.get(reference).filter(|spec| !spec.is_empty()))
@@ -137,41 +166,64 @@ impl Manifest {
             } else {
                 (!matches!(raw, "" | "*")).then_some(raw)
             };
-            rules.entry(name).or_default().push(OverrideRule {
+            let id = self.0.len();
+            self.0.push(OverrideRule {
+                key,
+                name,
                 selector,
                 replacement,
+                parent: Some(parent),
+                children: Vec::new(),
             });
-        }
-        Ok(rules)
-    }
-}
-
-fn effective_override<'a>(
-    rules: &Overrides<'a>,
-    name: &str,
-    requested: &str,
-) -> Result<Option<&'a str>, GraphError> {
-    let mut matching = None;
-    for rule in rules.get(name).into_iter().flatten() {
-        if let Some(selector) = &rule.selector {
-            let request = registry_dependency(name, requested)
-                .and_then(|(_, spec)| parse_npm_version_req(spec).ok())
-                .filter(|req| req.range().is_some())
-                .ok_or(COMPLEX_OVERRIDE)?;
-            if !selector.intersects(&request) {
-                continue;
+            self.0[parent].children.push(id);
+            if value.is_object() {
+                self.add_children(manifest, value, id, depth + 1)?;
             }
         }
-        // Overlapping selectors depend on npm's declaration order.
-        if matching.replace(rule).is_some() {
-            return Err(COMPLEX_OVERRIDE);
-        }
+        Ok(())
     }
-    Ok(matching.and_then(|rule| rule.replacement))
+
+    fn edge(
+        &self,
+        context: usize,
+        name: &str,
+        requested: &str,
+    ) -> Result<(usize, Option<&'a str>), GraphError> {
+        let mut shadowed = BTreeSet::new();
+        let mut selected = None;
+        for id in std::iter::successors(Some(context), |&id| self.0[id].parent) {
+            for rule_id in self.0[id]
+                .children
+                .iter()
+                .copied()
+                .chain((id != 0).then_some(id))
+            {
+                let rule = &self.0[rule_id];
+                if rule.name != name || !shadowed.insert(rule.key) {
+                    continue;
+                }
+                if let Some(selector) = &rule.selector {
+                    let request = registry_dependency(name, requested)
+                        .and_then(|(_, spec)| parse_npm_version_req(spec).ok())
+                        .filter(|req| req.range().is_some())
+                        .ok_or(COMPLEX_OVERRIDE)?;
+                    if !selector.intersects(&request) {
+                        continue;
+                    }
+                }
+                // Distinct overlapping selectors can depend on npm's declaration order.
+                if selected.replace((rule_id, rule.replacement)).is_some() {
+                    return Err(COMPLEX_OVERRIDE);
+                }
+            }
+        }
+        Ok(selected.unwrap_or((context, None)))
+    }
 }
 
 pub(super) fn verify(
     inputs: &ScanInputs,
+    projects: &Projects,
     catalog: &mut CatalogedVersions,
     audit: &mut CoverageAudit,
     native: bool,
@@ -179,7 +231,7 @@ pub(super) fn verify(
     let mut supplemental = BTreeMap::new();
     let mut manifests = BTreeMap::new();
     let mut locks = BTreeMap::new();
-    for path in inputs.paths().filter(|path| is_project_input(path)) {
+    for path in inputs.paths().filter(|path| inputs.is_project(path)) {
         match path.file_name().and_then(|name| name.to_str()) {
             Some("package.json") => {
                 let manifest = inputs
@@ -203,13 +255,18 @@ pub(super) fn verify(
                 }
             }
             Some("npm-shrinkwrap.json" | "package-lock.json") => {
-                let root = path.parent().unwrap_or(Path::new(""));
-                if path
-                    .file_name()
-                    .is_some_and(|name| name == "package-lock.json")
-                    && inputs.includes(&root.join("npm-shrinkwrap.json"))
+                let root = path.parent().unwrap_or_else(|| Path::new(""));
+                let manifest = root.join("package.json");
+                let orphan = !inputs.includes(&manifest) && !projects.owns_lock(path);
+                let shrinkwrap = root.join("npm-shrinkwrap.json");
+                if path.ends_with("package-lock.json")
+                    && (projects.selected(&manifest, &shrinkwrap)
+                        || orphan && inputs.includes(&shrinkwrap))
                 {
                     audit.rejected_sources.insert(path.to_path_buf());
+                    continue;
+                }
+                if !orphan && !projects.uses(path) {
                     continue;
                 }
                 let contents = inputs.read_text(path, MAX_LOCKFILE_BYTES).ok();
@@ -227,37 +284,26 @@ pub(super) fn verify(
                         supplemental.insert(path.to_path_buf(), extra);
                     }
                 }
-                if lock.is_none() {
-                    audit.rejected_sources.insert(path.to_path_buf());
-                }
-                locks.insert(root, (path, lock));
+                locks.insert(path, lock);
             }
             _ => {}
         }
     }
+    let mut conflicting = BTreeSet::new();
+    let mut other_evidence = BTreeSet::new();
     for (directory, manifest) in &manifests {
-        if manifest
-            .package_manager
-            .as_deref()
-            .is_some_and(|manager| !manager.starts_with("npm@"))
-        {
-            continue;
-        }
-        let own = locks.get(directory).map(|lock| (*directory, lock));
-        let workspace = directory.ancestors().skip(1).find_map(|root| {
-            let lock = locks.get(root)?;
-            let member = directory.strip_prefix(root).ok()?;
-            let root_manifest = manifests.get(root)?;
-            root_manifest.workspaces.as_ref()?;
-            let root_node = lock.1.as_ref()?.packages.get(Path::new(""))?;
-            let workspace_path =
-                workspace_member(root_node, root_manifest, member, manifest, lock.1.as_ref()?)?;
-            workspace_path.then_some((root, lock))
-        });
-        let Some((root, (source, lock))) = own.or(workspace) else {
+        let project = directory.join("package.json");
+        let Some(resolution) = projects
+            .resolution(&project)
+            .filter(|r| r.manager == Manager::Npm)
+        else {
             continue;
         };
-        let project = directory.join("package.json");
+        let source = resolution.lock.as_path();
+        let Some(lock) = locks.get(source) else {
+            continue;
+        };
+        let root = source.parent().unwrap_or_else(|| Path::new(""));
         let importer = directory
             .strip_prefix(root)
             .expect("npm workspace root is an ancestor");
@@ -287,7 +333,10 @@ pub(super) fn verify(
                     .then_some((lock, node))
                     .ok_or(DIFFERENT_REQUESTS)
             });
-        let overrides = manifests[root].root_overrides();
+        let overrides = manifests
+            .get(root)
+            .ok_or(MISSING_EDGE)
+            .and_then(Manifest::root_overrides);
         let development = !manifest.dev_dependencies.is_empty();
         for (target, include_dev) in [("Runtime", false), ("Development", true)]
             .into_iter()
@@ -304,19 +353,29 @@ pub(super) fn verify(
                 )
             });
             let evidence = match selected {
-                Ok(packages) => TargetEvidence::Verified { source, packages },
+                Ok(packages) => {
+                    other_evidence.insert(source);
+                    TargetEvidence::Verified { source, packages }
+                }
                 Err(GraphError::Conflict(reason)) => {
-                    audit.rejected_sources.insert(source.to_path_buf());
+                    conflicting.insert(source);
                     TargetEvidence::Conflicting(source, reason)
                 }
                 Err(GraphError::Unverified(reason)) => {
+                    other_evidence.insert(source);
                     TargetEvidence::Unverified(Some(source), reason)
                 }
             };
             audit.record(&project, "JavaScript", target, evidence);
         }
     }
-    for (root, (source, _)) in &locks {
+    audit.rejected_sources.extend(
+        conflicting
+            .difference(&other_evidence)
+            .map(|p| p.to_path_buf()),
+    );
+    for source in locks.keys().copied() {
+        let root = source.parent().unwrap_or_else(|| Path::new(""));
         if !inputs.includes(&root.join("package.json")) {
             audit.unknown_targets(
                 source,
@@ -331,6 +390,45 @@ pub(super) fn verify(
         .into_iter()
         .filter(|(path, _)| !audit.rejected_sources.contains(path))
         .flat_map(|(_, packages)| packages)
+        .collect()
+}
+
+pub(super) fn workspace_members(
+    inputs: &ScanInputs,
+    source: &Path,
+    manifests: &BTreeMap<&Path, Value>,
+) -> BTreeSet<PathBuf> {
+    let Some(root) = source.parent() else {
+        return BTreeSet::new();
+    };
+    let lock = inputs
+        .read_text(source, MAX_LOCKFILE_BYTES)
+        .ok()
+        .and_then(|text| serde_json::from_str::<NpmLock>(text.trim_start_matches('\u{feff}')).ok());
+    let Some(lock) = lock else {
+        return BTreeSet::new();
+    };
+    let Some(root_node) = lock.packages.get(Path::new("")) else {
+        return BTreeSet::new();
+    };
+    let Some(current) = manifests
+        .get(root)
+        .and_then(|manifest| Manifest::deserialize(manifest).ok())
+    else {
+        return BTreeSet::new();
+    };
+    manifests
+        .iter()
+        .filter_map(|(&directory, data)| {
+            let importer = directory.strip_prefix(root).ok()?;
+            if importer.as_os_str().is_empty() {
+                return None;
+            }
+            let member = Manifest::deserialize(data).ok()?;
+            workspace_member(root_node, &current, importer, &member, &lock)
+                .filter(|matches| *matches)
+                .map(|_| directory.to_path_buf())
+        })
         .collect()
 }
 
@@ -361,26 +459,24 @@ pub(super) fn workspace_matches(config: &Value, importer: &Path) -> Option<bool>
     let patterns = config
         .as_array()
         .or_else(|| config.get("packages")?.as_array())?;
-    if patterns.iter().any(|pattern| {
-        pattern.as_str().is_none_or(|pattern| {
-            pattern.starts_with('!') || pattern.contains(['{', '}', '(', ')'])
-        })
-    }) {
-        return None;
-    }
-    Some(patterns.iter().filter_map(Value::as_str).any(|pattern| {
-        glob::Pattern::new(pattern.trim_start_matches("./").trim_end_matches('/')).is_ok_and(
-            |pattern| {
-                pattern.matches_path_with(
+    patterns.iter().try_fold(false, |matched, pattern| {
+        let pattern = pattern.as_str()?;
+        if pattern.starts_with('!') || pattern.contains(['{', '}', '(', ')']) {
+            return None;
+        }
+        let pattern =
+            glob::Pattern::new(pattern.trim_start_matches("./").trim_end_matches('/')).ok()?;
+        Some(
+            matched
+                || pattern.matches_path_with(
                     importer,
                     glob::MatchOptions {
                         require_literal_separator: true,
                         ..glob::MatchOptions::new()
                     },
-                )
-            },
+                ),
         )
-    }))
+    })
 }
 
 pub(super) fn valid_package_name(name: &str) -> bool {
@@ -535,33 +631,33 @@ impl NpmLock {
         source: &Path,
         catalog: &CatalogedVersions,
     ) -> Result<BTreeSet<CoveredPackage>, GraphError> {
-        let mut pending = Vec::from([(root, owner, include_dev)]);
-        let mut seen = BTreeSet::from([root]);
+        let mut pending = Vec::from([(root, owner, include_dev, 0)]);
+        let mut seen = BTreeSet::from([(root, 0)]);
         let mut packages = BTreeSet::new();
-        while let Some((from, current, dev)) = pending.pop() {
+        while let Some((from, current, dev, context)) = pending.pop() {
             for (name, requested, optional_peer) in edges(current, dev) {
-                let mut override_spec = effective_override(overrides, name, requested)?;
-                if from.as_os_str().is_empty()
-                    && override_spec.is_some_and(|spec| spec != requested)
-                {
-                    return Err(DIFFERENT_REQUESTS);
-                }
                 let Some((location, node)) = self.resolve(from, name) else {
                     if optional_peer {
                         continue;
                     }
                     return Err(MISSING_EDGE);
                 };
-                // npm validates bundled and shrinkwrapped packages against the original request.
-                if override_spec.is_some()
-                    && (node.in_bundle
-                        || location.ancestors().any(|path| {
-                            self.packages
-                                .get(path)
-                                .is_some_and(|ancestor| ancestor.has_shrinkwrap)
-                        }))
+                // Resolve the package placement first. Bundles and published shrinkwraps
+                // keep the original request, even when an inherited override would match.
+                let (next_context, override_spec) = if node.in_bundle
+                    || location.ancestors().chain(from.ancestors()).any(|path| {
+                        self.packages
+                            .get(path)
+                            .is_some_and(|ancestor| ancestor.has_shrinkwrap)
+                    }) {
+                    (0, None)
+                } else {
+                    overrides.edge(context, name, requested)?
+                };
+                if from.as_os_str().is_empty()
+                    && override_spec.is_some_and(|spec| spec != requested)
                 {
-                    override_spec = None;
+                    return Err(DIFFERENT_REQUESTS);
                 }
                 let mut selected = (location, node);
                 if node.link {
@@ -607,11 +703,11 @@ impl NpmLock {
                         version: version.to_owned(),
                     });
                 }
-                if seen.insert(selected.0) {
+                if seen.insert((selected.0, next_context)) {
                     if seen.len() > MAX_VISITED_PACKAGES {
                         return Err(MISSING_EDGE);
                     }
-                    pending.push((selected.0, selected.1, false));
+                    pending.push((selected.0, selected.1, false, next_context));
                 }
             }
         }

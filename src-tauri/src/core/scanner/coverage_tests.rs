@@ -32,6 +32,15 @@ impl Fixture {
         packages: &[(&str, &str, &str, &str)],
         graph: Option<&build_graph::BuildGraph>,
     ) -> ScanInventory {
+        self.scan_source(packages, graph, RepoSourceType::Local)
+    }
+
+    fn scan_source(
+        &self,
+        packages: &[(&str, &str, &str, &str)],
+        graph: Option<&build_graph::BuildGraph>,
+        source_type: RepoSourceType,
+    ) -> ScanInventory {
         let cdx = json!({"bomFormat":"CycloneDX", "specVersion":"1.7", "components": packages.iter().map(|(ecosystem, name, version, path)| json!({
             "type":"library", "name":name, "version":version, "purl":format!("pkg:{ecosystem}/{name}@{version}"),
             "properties":[{"name":"syft:location:0:path", "value":format!("/{path}")}]
@@ -45,14 +54,16 @@ impl Fixture {
         })).collect::<Vec<_>>()});
         let mut evidence =
             ScanEvidence::for_nuget_test(self.root.path(), Vec::new(), Vec::new(), None);
+        evidence.source_type = source_type;
         let build_inputs = graph
             .map(build_graph::BuildGraph::input_paths)
             .unwrap_or_default();
         evidence.inputs = Arc::new(
-            inputs::ScanInputs::capture_with_build_inputs(
+            inputs::ScanInputs::capture_source(
                 self.root.path(),
                 &serde_json::to_vec(&files).unwrap(),
                 &build_inputs,
+                source_type == RepoSourceType::Local,
             )
             .unwrap(),
         );
@@ -224,7 +235,7 @@ fn bun_proves_workspace_resolutions_from_its_own_package_paths() {
         r#"{"name":"@example/api","version":"1.0.0","dependencies":{"fixture-lib":"1.0.0"}}"#,
     );
     let stale = fixture.scan(&packages, None);
-    assert!(stale.rejected_sources.contains(Path::new("bun.lock")));
+    assert!(!stale.rejected_sources.contains(Path::new("bun.lock")));
     assert!(stale
         .evidence
         .project_coverage
@@ -292,7 +303,12 @@ fn npm_applies_root_overrides_to_the_reachable_version() {
         (
             json!({"parent":{"leaf":"1.2.0"}}),
             "1.1.0",
-            Status::Unverified,
+            Status::Conflicting,
+        ),
+        (
+            json!({"parent":{"leaf":"1.2.0"}}),
+            "1.2.0",
+            Status::Verified,
         ),
     ] {
         manifest["overrides"] = rule;
@@ -932,9 +948,14 @@ fn findings_from_a_shared_advisory_require_evidence_for_every_project() {
             ("admin/package.json", admin_verified),
         ] {
             let project = Path::new(project);
+            let source = project.with_file_name("bun.lock");
+            evidence.scope.javascript_locks.insert(
+                project.to_string_lossy().into_owned(),
+                source.to_string_lossy().into_owned(),
+            );
             let resolution = if verified {
                 TargetEvidence::Verified {
-                    source: project,
+                    source: &source,
                     packages: BTreeSet::new(),
                 }
             } else {
@@ -953,6 +974,12 @@ fn findings_from_a_shared_advisory_require_evidence_for_every_project() {
     };
     assert!(!current(false).covers_finding(&earlier.scope, Some(coverage), &finding.package_name));
     assert!(current(true).covers_finding(&earlier.scope, Some(coverage), &finding.package_name));
+    let mut switched = current(true);
+    switched
+        .scope
+        .javascript_locks
+        .insert("web/package.json".into(), "web/yarn.lock".into());
+    assert!(!switched.covers_finding(&earlier.scope, Some(coverage), &finding.package_name));
     assert!(!current(true).covers_finding(&earlier.scope, None, &finding.package_name));
 }
 
@@ -995,12 +1022,11 @@ fn a_static_resolution_does_not_replace_an_unseen_imported_target() {
         .unwrap()
         .is_complete());
     let coverage = FindingCoverage {
-        projects: BTreeMap::new(),
         imported_targets: BTreeMap::from([(
             "package.json".into(),
             BTreeSet::from(["JavaScript\0Packaging".into()]),
         )]),
-        unassigned: false,
+        ..Default::default()
     };
     assert!(!current
         .evidence
@@ -1232,6 +1258,7 @@ fn pnpm_importer_must_belong_to_the_current_workspace() {
         r#"{"name":"root","packageManager":"pnpm@10.0.0"}"#,
     );
     fixture.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    fixture.write("packages/.generated/package.json", "{}");
     for project in [
         "packages/client/package.json",
         "tools/standalone/package.json",
@@ -1274,6 +1301,7 @@ snapshots:
     };
     assert_eq!(status("packages/client/package.json"), Status::Verified);
     assert_eq!(status("tools/standalone/package.json"), Status::Missing);
+    assert_eq!(status("packages/.generated/package.json"), Status::Verified);
 }
 
 #[test]
@@ -1747,4 +1775,592 @@ fn an_unassigned_lockfile_with_cataloged_packages_prevents_complete_coverage() {
         .iter()
         .any(|target| target.project_path == "infra/.terraform.lock.hcl"
             && target.ecosystem == "terraform"));
+}
+
+#[test]
+fn repository_discovery_classifies_registry_items_and_proven_release_copies() {
+    let mut fixture = Fixture::new();
+    let git = |args: &[&str]| {
+        let output =
+            crate::core::git::run_sync(fixture.root.path(), args, Duration::from_secs(5), 8192)
+                .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    fixture.write(".gitignore", "dist/\n");
+    fixture.write("package.json", r#"{"name":"release","version":"1.0.0","packageManager":"npm@10.9.8","bin":{"release":"run.js"},"files":["run.js"],"dependencies":{"lib":"1"}}"#);
+    fixture.write("package-lock.json", r#"{"lockfileVersion":3,"packages":{"":{"name":"release","version":"1.0.0","dependencies":{"lib":"1"}},"node_modules/lib":{"version":"1.0.0"}}}"#);
+    fixture.write("run.js", "const entry = true;\n");
+    let copy = r#"{"name":"release","version":"1.0.0","bin":{"release":"run.js"},"files":["run.js"],"dependencies":{"lib":"1"}}"#;
+    fixture.write("dist/package/package.json", copy);
+    fixture.write("dist/package/run.js", "const entry = true;\n");
+    fixture.write("dist/changed/package.json", copy);
+    fixture.write("dist/changed/run.js", "const entry = false;\n");
+    let mut development_copy: Value = serde_json::from_str(copy).unwrap();
+    development_copy["devDependencies"] = json!({"test-runner":"1"});
+    fixture.write(
+        "dist/development/package.json",
+        development_copy.to_string(),
+    );
+    fixture.write("dist/development/run.js", "const entry = true;\n");
+    fixture.write(
+        "dist/independent/package.json",
+        r#"{"name":"independent","dependencies":{"other":"2"}}"#,
+    );
+    fixture.write(
+        "new/package.json",
+        r#"{"name":"new","dependencies":{"other":"2"}}"#,
+    );
+    let registry = r#"{"$schema":"https://ui.shadcn.com/schema/registry-item.json","name":"composer","type":"registry:ui"}"#;
+    fixture.write("tracked/composer.json", registry);
+    fixture.write("untracked/composer.json", registry);
+    let mut mixed: Value = serde_json::from_str(registry).unwrap();
+    mixed["require"] = json!({"example/package":"^1"});
+    fixture.write("mixed/composer.json", mixed.to_string());
+    fixture.write(
+        "php/composer.json",
+        r#"{"require":{"example/package":"^1"}}"#,
+    );
+    fixture.write("broken/composer.json", r#"{"require":"#);
+    let git = |args: &[&str]| {
+        let result =
+            crate::core::git::run_sync(fixture.root.path(), args, Duration::from_secs(5), 8192)
+                .unwrap();
+        assert!(result.status.success());
+    };
+    git(&[
+        "add",
+        "--",
+        ".gitignore",
+        "package.json",
+        "package-lock.json",
+        "run.js",
+        "tracked/composer.json",
+    ]);
+    let packages = [
+        ("npm", "lib", "1.0.0", "package-lock.json"),
+        (
+            "npm",
+            "local-artifact",
+            "2.0.0",
+            "dist/package/node_modules/local-artifact/package.json",
+        ),
+    ];
+    let inventory = fixture.scan(&packages, None);
+    let report = inventory.evidence.project_coverage.as_ref().unwrap();
+    let has_project = |name| {
+        report
+            .targets
+            .iter()
+            .any(|target| target.project_path == name)
+    };
+    for project in [
+        "tracked/composer.json",
+        "untracked/composer.json",
+        "dist/package/package.json",
+    ] {
+        assert!(!has_project(project), "{project}");
+    }
+    for project in [
+        "php/composer.json",
+        "broken/composer.json",
+        "mixed/composer.json",
+        "dist/changed/package.json",
+        "dist/development/package.json",
+        "dist/independent/package.json",
+        "new/package.json",
+    ] {
+        assert!(has_project(project), "{project}");
+    }
+    assert!(inventory
+        .packages
+        .iter()
+        .any(|package| package.name == "local-artifact"));
+    let github = fixture.scan_source(&packages, None, RepoSourceType::Github);
+    assert!(github
+        .evidence
+        .project_coverage
+        .unwrap()
+        .targets
+        .iter()
+        .any(|target| target.project_path == "dist/package/package.json"));
+
+    fixture.write("dist/package/run.js", "const entry = 1;\n");
+    let changed = fixture.scan(&packages, None);
+    assert!(!inventory
+        .evidence
+        .inputs
+        .same_selected_inputs(&changed.evidence.inputs));
+    assert!(changed
+        .evidence
+        .project_coverage
+        .unwrap()
+        .targets
+        .iter()
+        .any(|target| target.project_path == "dist/package/package.json"));
+}
+
+#[test]
+fn npm_nested_overrides_follow_each_edge_into_a_hoisted_package() {
+    let mut fixture = Fixture::new();
+    let mut manifest = json!({"dependencies":{"parent":"1","other":"1"}});
+    let mut lock = json!({"lockfileVersion":3,"packages":{
+        "":manifest, "node_modules/parent":{"version":"1.0.0","dependencies":{"shared":"1"}},
+        "node_modules/other":{"version":"1.0.0","dependencies":{"shared":"1","leaf":"2"}},
+        "node_modules/shared":{"version":"1.0.0","dependencies":{"leaf":"^1"}},
+        "node_modules/leaf":{"version":"1.2.0"},
+        "node_modules/other/node_modules/leaf":{"version":"2.0.0"}
+    }});
+    manifest["overrides"] = json!({"parent":{"shared":{"leaf":"1.2.0"}}});
+    fixture.write("package.json", manifest.to_string());
+    let packages = [
+        ("npm", "parent", "1.0.0", "package-lock.json"),
+        ("npm", "other", "1.0.0", "package-lock.json"),
+        ("npm", "shared", "1.0.0", "package-lock.json"),
+        ("npm", "leaf", "1.2.0", "package-lock.json"),
+        ("npm", "leaf", "2.0.0", "package-lock.json"),
+    ];
+    for lock_version in [2, 3] {
+        lock["lockfileVersion"] = json!(lock_version);
+        fixture.write("package-lock.json", lock.to_string());
+        assert!(fixture
+            .scan(&packages, None)
+            .evidence
+            .project_coverage
+            .unwrap()
+            .is_complete());
+    }
+    lock["packages"]["node_modules/leaf"]["version"] = json!("1.1.0");
+    fixture.write("package-lock.json", lock.to_string());
+    let mut stale = packages;
+    stale[3].2 = "1.1.0";
+    assert_eq!(
+        fixture
+            .scan(&stale, None)
+            .evidence
+            .project_coverage
+            .unwrap()
+            .targets[0]
+            .status,
+        Status::Conflicting
+    );
+
+    manifest["overrides"] = json!({"parent":{"shared":{"leaf@^1":"1.1.0","leaf@^1.0.0":"1.2.0"}}});
+    fixture.write("package.json", manifest.to_string());
+    let unresolved = fixture.scan(&stale, None);
+    assert_eq!(
+        unresolved.evidence.project_coverage.unwrap().targets[0].status,
+        Status::Unverified
+    );
+    assert!(unresolved.rejected_sources.is_empty());
+}
+
+#[test]
+fn javascript_lock_selection_and_imports_require_the_chosen_inputs_and_each_target() {
+    use crate::core::hashing::sha256_hex;
+    let mut fixture = Fixture::new();
+    let mut manifest =
+        json!({"dependencies":{"example":"1"},"devDependencies":{"test-runner":"1"}});
+    fixture.write("app/package.json", manifest.to_string());
+    fixture.write("app/package-lock.json", r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"example":"2"}},"node_modules/example":{"version":"2.0.0"}}}"#);
+    let yarn_lock = "# yarn lockfile v1\n\nexample@1:\n  version \"1.0.0\"\n\ntest-runner@1:\n  version \"1.0.0\"\n";
+    fixture.write("app/yarn.lock", yarn_lock);
+    fixture.write(
+        "independent/package.json",
+        r#"{"name":"separate","dependencies":{"library":"1"}}"#,
+    );
+    fixture.write("independent/package-lock.json", r#"{"lockfileVersion":3,"packages":{"":{"name":"separate","dependencies":{"library":"1"}},"node_modules/library":{"version":"1.0.0"}}}"#);
+    let packages = [
+        ("npm", "example", "1.0.0", "app/yarn.lock"),
+        ("npm", "example", "2.0.0", "app/package-lock.json"),
+        ("npm", "library", "1.0.0", "independent/package-lock.json"),
+        ("npm", "test-runner", "1.0.0", "app/yarn.lock"),
+    ];
+    let mixed = fixture.scan(&packages, None);
+    assert!(mixed.rejected_sources.is_empty());
+    let report = mixed.evidence.project_coverage.unwrap();
+    let runtime = report
+        .targets
+        .iter()
+        .find(|row| row.project_path == "app/package.json" && row.target == "Runtime")
+        .unwrap();
+    assert_eq!(runtime.status, Status::Unverified);
+    assert!(runtime.reason.as_ref().unwrap().contains("app/yarn.lock"));
+    assert!(report.targets.iter().any(
+        |row| row.project_path == "independent/package.json" && row.status == Status::Verified
+    ));
+
+    manifest["packageManager"] = json!("yarn@1.22.22");
+    let manifest = manifest.to_string();
+    fixture.write("app/package.json", &manifest);
+    let yarn_config = "enableGlobalCache: false\n";
+    fixture.write("app/.yarnrc.yml", yarn_config);
+    let selected = fixture.scan(&packages, None);
+    let report = selected.evidence.project_coverage.unwrap();
+    assert!(report
+        .targets
+        .iter()
+        .filter(|row| row.project_path == "app/package.json")
+        .all(|row| row.status == Status::Unverified
+            && row.source_path.as_deref() == Some("app/yarn.lock")));
+    assert!(selected.rejected_sources.is_empty());
+
+    let graph = |files: Value, all: bool| {
+        let mut targets = vec![
+            json!({"project":"app/package.json","ecosystem":"JavaScript","target":"Runtime",
+            "roots":["example"],"packages":[{"id":"example","purl":"pkg:npm/example@1.0.0","dependencies":[]}]}),
+        ];
+        if all {
+            targets.push(
+                json!({"project":"app/package.json","ecosystem":"JavaScript","target":"Development",
+                "roots":["example","runner"],"packages":[
+                  {"id":"example","purl":"pkg:npm/example@1.0.0","dependencies":[]},
+                  {"id":"runner","purl":"pkg:npm/test-runner@1.0.0","dependencies":[]}
+                ]}),
+            );
+        }
+        let expected = if all {
+            vec!["Runtime", "Development"]
+        } else {
+            vec!["Runtime"]
+        };
+        build_graph::BuildGraph::parse(&json!({"version":1,"revision":"a".repeat(40),
+            "inputs":files,"targets":targets,
+            "expectedTargets":[{"project":"app/package.json","ecosystem":"JavaScript","targets":expected}]
+        }).to_string()).unwrap()
+    };
+    let files = json!({"app/package.json":sha256_hex(manifest.as_bytes()), "app/yarn.lock":sha256_hex(yarn_lock.as_bytes()), "app/.yarnrc.yml":sha256_hex(yarn_config.as_bytes())});
+    for missing in ["app/yarn.lock", "app/.yarnrc.yml"] {
+        let mut incomplete = files.clone();
+        incomplete.as_object_mut().unwrap().remove(missing);
+        let invalid = fixture.scan(&packages, Some(&graph(incomplete, true)));
+        assert!(invalid.additional_artifacts.is_empty());
+        assert!(invalid
+            .evidence
+            .coverage_warnings
+            .iter()
+            .any(|warning| warning.contains("missing required")));
+    }
+    let partial = fixture.scan(&packages, Some(&graph(files.clone(), false)));
+    let report = partial.evidence.project_coverage.unwrap();
+    assert!(report
+        .targets
+        .iter()
+        .any(|row| row.project_path == "app/package.json"
+            && row.target == "Runtime"
+            && row.status == Status::Verified));
+    assert!(report
+        .targets
+        .iter()
+        .any(|row| row.project_path == "app/package.json"
+            && row.target == "Development"
+            && row.status != Status::Verified));
+    let graph = graph(files, true);
+    let complete = fixture.scan(&packages, Some(&graph));
+    assert!(complete.evidence.project_coverage.unwrap().is_complete());
+    assert!(fixture
+        .scan(&packages[..3], Some(&graph))
+        .additional_artifacts
+        .is_empty());
+    let mut wrong_version = serde_json::to_value(&graph).unwrap();
+    wrong_version["targets"][0]["packages"][0]["purl"] = json!("pkg:npm/example@1.2.0");
+    let wrong_version = build_graph::BuildGraph::parse(&wrong_version.to_string()).unwrap();
+    assert!(fixture
+        .scan(&packages, Some(&wrong_version))
+        .additional_artifacts
+        .is_empty());
+    let mut incomplete = serde_json::to_value(&graph).unwrap();
+    incomplete["targets"][0]["roots"] = json!([]);
+    incomplete["targets"][0]["packages"] = json!([]);
+    let incomplete = build_graph::BuildGraph::parse(&incomplete.to_string()).unwrap();
+    let incomplete = fixture.scan(&packages, Some(&incomplete));
+    assert!(incomplete.additional_artifacts.is_empty());
+    assert!(incomplete
+        .evidence
+        .coverage_warnings
+        .iter()
+        .any(|warning| warning.contains("declared example dependency")));
+    let stale_source = SourceSnapshot {
+        revision: Some("b".repeat(40)),
+        dirty: Some(false),
+    };
+    assert!(!graph.matches(&stale_source));
+}
+
+#[test]
+fn bun_local_platform_evidence_cannot_cover_an_older_unrestricted_target() {
+    use crate::core::hashing::sha256_hex;
+
+    let mut fixture = Fixture::new();
+    let manifest = r#"{"name":"app","optionalDependencies":{"example":"1"}}"#;
+    let lock = r#"{"lockfileVersion":2,"workspaces":{"":{"name":"app","optionalDependencies":{"example":"1"}}},"packages":{"example":["example@1.0.0","",{"os":"darwin"},""]}}"#;
+    fixture.write("package.json", manifest);
+    fixture.write("bun.lock", lock);
+    let packages = [("npm", "example", "1.0.0", "bun.lock")];
+    let local = fixture.scan(&packages, None).evidence;
+    let report = local.project_coverage.as_ref().unwrap();
+    let target = &report.targets[0];
+    assert_eq!(target.status, Status::Verified);
+    assert!(target.target.starts_with("Runtime (local "));
+    let exact = FindingCoverage {
+        projects: BTreeMap::from([(
+            "package.json".into(),
+            Some(BTreeSet::from([format!("JavaScript\0{}", target.target)])),
+        )]),
+        ..Default::default()
+    };
+    assert!(local.covers_finding(&local.scope, Some(&exact), "example"));
+
+    let mut old = local.scope.clone();
+    old.platform_projects.clear();
+    let broad = BTreeSet::from(["JavaScript\0Runtime".into()]);
+    old.project_scopes
+        .insert("package.json".into(), broad.clone());
+    let broad = FindingCoverage {
+        projects: BTreeMap::from([("package.json".into(), Some(broad))]),
+        ..Default::default()
+    };
+    assert!(!local.covers_finding(&old, Some(&broad), "example"));
+    assert!(!local.covers_finding(&old, None, "example"));
+    assert!(!local.default_scope);
+
+    let remote = fixture
+        .scan_source(&packages, None, RepoSourceType::Github)
+        .evidence;
+    let remote_target = &remote.project_coverage.as_ref().unwrap().targets[0];
+    assert_eq!(remote_target.status, Status::Unverified);
+    assert!(remote_target.reason.as_ref().unwrap().contains("known os"));
+    assert!(!remote.covers_finding(&local.scope, Some(&exact), "example"));
+
+    let import = |target| {
+        let graph = build_graph::BuildGraph::parse(&json!({"version":1,"revision":"a".repeat(40),
+            "inputs":{"package.json":sha256_hex(manifest.as_bytes()),"bun.lock":sha256_hex(lock.as_bytes())},
+            "targets":[{"project":"package.json","ecosystem":"JavaScript","target":target,
+              "roots":[],"packages":[]}] }).to_string()).unwrap();
+        fixture
+            .scan_source(&packages, Some(&graph), RepoSourceType::Github)
+            .evidence
+    };
+    let generic = import("Runtime");
+    assert!(!generic.project_coverage.unwrap().is_complete());
+    assert!(generic
+        .coverage_warnings
+        .iter()
+        .any(|warning| warning.contains("identify the platform")));
+    let specific = import("Runtime (Linux x64)").project_coverage.unwrap();
+    assert_eq!(specific.verified_targets, 1);
+    assert!(!specific.is_complete());
+}
+
+#[test]
+fn reconciliation_requires_the_previous_target_and_lock() {
+    use coverage::TargetEvidence;
+
+    let mut fixture = Fixture::new();
+    fixture.write("package.json", r#"{"name":"example"}"#);
+    let project = Path::new("package.json");
+    let runtime = BTreeSet::from(["JavaScript\0Runtime".into()]);
+    let static_finding = FindingCoverage {
+        projects: BTreeMap::from([("package.json".into(), Some(runtime.clone()))]),
+        ..Default::default()
+    };
+    let imported_finding = FindingCoverage {
+        imported_targets: BTreeMap::from([("package.json".into(), runtime)]),
+        ..Default::default()
+    };
+    let record = |target, source| {
+        let mut audit = coverage::CoverageAudit::default();
+        audit.record(
+            project,
+            "JavaScript",
+            target,
+            TargetEvidence::Verified {
+                source: Path::new(source),
+                packages: BTreeSet::new(),
+            },
+        );
+        audit
+    };
+    let mut previous = fixture.scan(&[], None).evidence;
+    previous
+        .scope
+        .javascript_locks
+        .insert("package.json".into(), "yarn.lock".into());
+    let mut current = previous.clone();
+    current.record_project_coverage(record("Runtime (Linux x64)", build_graph::IMPORTED_SOURCE));
+    assert!(!current.covers_finding(&previous.scope, Some(&static_finding), "example"));
+
+    let mut partial = record("Runtime", "yarn.lock");
+    partial.record_expected_targets(project, "JavaScript", &["Runtime".to_owned()]);
+    current.record_project_coverage(partial);
+    assert!(!current.covers_finding(&previous.scope, Some(&static_finding), "example"));
+
+    current.record_project_coverage(record("Runtime", build_graph::IMPORTED_SOURCE));
+    assert!(current.covers_finding(&previous.scope, Some(&imported_finding), "example"));
+    current
+        .scope
+        .javascript_locks
+        .insert("package.json".into(), "package-lock.json".into());
+    assert!(!current.covers_finding(&previous.scope, Some(&imported_finding), "example"));
+    previous.scope.javascript_locks.clear();
+    assert!(!current.covers_finding(&previous.scope, Some(&imported_finding), "example"));
+}
+
+#[test]
+fn a_runtime_import_cannot_clear_an_unproven_development_target_or_omit_declared_roots() {
+    use crate::core::hashing::sha256_hex;
+
+    let mut fixture = Fixture::new();
+    let manifest = r#"{"name":"app","devDependencies":{"test-runner":"1"}}"#;
+    let unsupported_lock = r#"{"lockfileVersion":42,"workspaces":{"":{}},"packages":{}}"#;
+    fixture.write("bun/package.json", manifest);
+    fixture.write("bun/bun.lock", unsupported_lock);
+    let no_lock = r#"{"name":"app","dependencies":{"example":"1"}}"#;
+    fixture.write("without-lock/package.json", no_lock);
+    let invalid_manifest = r#""invalid""#;
+    fixture.write("invalid/package.json", invalid_manifest);
+    let graph = |project, inputs: Value| {
+        build_graph::BuildGraph::parse(
+            &json!({"version":1,"revision":"a".repeat(40),
+                "inputs":inputs,"targets":[{"project":project,"ecosystem":"JavaScript",
+                  "target":"Runtime","roots":[],"packages":[]}]
+            })
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let split = graph(
+        "bun/package.json",
+        json!({"bun/package.json":sha256_hex(manifest.as_bytes()),
+        "bun/bun.lock":sha256_hex(unsupported_lock.as_bytes())}),
+    );
+    let scan = fixture.scan(&[], Some(&split));
+    let report = scan.evidence.project_coverage.unwrap();
+    assert!(report
+        .targets
+        .iter()
+        .any(|target| target.project_path == "bun/package.json"
+            && target.target == "Development"
+            && target.status != Status::Verified));
+    for (project, manifest) in [
+        ("without-lock/package.json", no_lock),
+        ("invalid/package.json", invalid_manifest),
+    ] {
+        let empty = graph(project, json!({(project):sha256_hex(manifest.as_bytes())}));
+        let scan = fixture.scan(&[], Some(&empty));
+        assert!(scan
+            .evidence
+            .project_coverage
+            .unwrap()
+            .targets
+            .iter()
+            .any(|target| target.project_path == project && target.status != Status::Verified));
+    }
+}
+
+#[test]
+fn a_missing_workspace_link_cannot_verify_an_empty_workspace() {
+    let mut fixture = Fixture::new();
+    fixture.write(
+        "package.json",
+        r#"{"name":"example-root","version":"1.0.0","workspaces":["apps/*"]}"#,
+    );
+    fixture.write(
+        "apps/worker/package.json",
+        r#"{"name":"example-worker","version":"1.0.0"}"#,
+    );
+    let mut lock = json!({"lockfileVersion":3,"packages":{
+      "":{"name":"example-root","version":"1.0.0","workspaces":["apps/*"]}
+    }});
+    fixture.write("package-lock.json", lock.to_string());
+    let report = fixture.scan(&[], None).evidence.project_coverage.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(report.total_targets, 2);
+    assert_eq!(report.verified_targets, 0);
+
+    lock["packages"]["apps/worker"] = json!({"name":"example-worker","version":"1.0.0"});
+    lock["packages"]["node_modules/example-worker"] = json!({"link":true,"resolved":"apps/worker"});
+    fixture.write("package-lock.json", lock.to_string());
+    assert!(fixture
+        .scan(&[], None)
+        .evidence
+        .project_coverage
+        .unwrap()
+        .is_complete());
+
+    fixture.write(
+        "apps/standalone/package.json",
+        r#"{"name":"standalone","packageManager":"bun@1.4.5"}"#,
+    );
+    fixture.write(
+        "apps/standalone/bun.lock",
+        r#"{"lockfileVersion":2,"workspaces":{"":{"name":"standalone"}},"packages":{}}"#,
+    );
+    let report = fixture.scan(&[], None).evidence.project_coverage.unwrap();
+    assert!(!report.is_complete());
+    assert!(report.targets.iter().any(|target| target.project_path
+        == "apps/standalone/package.json"
+        && target.source_path.as_deref() == Some("apps/standalone/bun.lock")
+        && target.status == Status::Verified));
+}
+
+#[test]
+fn pnpm_configuration_without_package_patterns_does_not_claim_unlinked_projects() {
+    let mut fixture = Fixture::new();
+    fixture.write(
+        "package.json",
+        r#"{"name":"app","packageManager":"pnpm@11.15.1"}"#,
+    );
+    fixture.write("pnpm-workspace.yaml", "frozenLockfile: true\n");
+    fixture.write(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
+    );
+    fixture.write(".next/package.json", r#"{"type":"commonjs"}"#);
+    fixture.write(
+        "tools/independent/package.json",
+        r#"{"name":"independent"}"#,
+    );
+    let evidence = fixture.scan(&[], None).evidence;
+    assert!(evidence.project_coverage.unwrap().is_complete());
+    assert_eq!(evidence.scope.javascript_locks.len(), 1);
+}
+
+#[test]
+fn nuget_identifies_foreign_restore_without_marking_other_targets_verified() {
+    use crate::core::hashing::sha256_hex;
+    let mut fixture = Fixture::new();
+    let project = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>net8.0;net9.0</TargetFrameworks><RuntimeIdentifier>linux-x64</RuntimeIdentifier></PropertyGroup><ItemGroup><PackageReference Include="Example" Version="[1.0.0]" /></ItemGroup></Project>"#;
+    fixture.write("App.csproj", project);
+    let foreign = fixture.root.path().join("foreign/Other.csproj");
+    fixture.write("obj/project.assets.json", json!({
+        "version":3,"project":{"restore":{"projectPath":foreign,"outputPath":"/other/obj","frameworks":{}}},
+        "targets":{},"libraries":{}
+    }).to_string());
+    let graph = build_graph::BuildGraph::parse(&json!({
+        "version":1,"revision":"a".repeat(40),
+        "inputs":{"App.csproj":sha256_hex(project.as_bytes())},
+        "targets":[{"project":"App.csproj","ecosystem":"NuGet","target":"net8.0","roots":["example"],
+        "packages":[{"id":"example","purl":"pkg:nuget/Example@1.0.0","dependencies":[]}]}]
+    }).to_string()).unwrap();
+    let result = fixture.scan(&[], Some(&graph));
+    let report = result.evidence.project_coverage.unwrap();
+    assert_eq!(report.total_targets, 4);
+    assert_eq!(report.verified_targets, 1);
+    for row in report.targets {
+        if row.target == "net8.0" {
+            assert_eq!(row.status, Status::Verified);
+        } else {
+            assert_eq!(row.status, Status::Unverified);
+            assert!(row
+                .reason
+                .unwrap()
+                .contains("could not be uniquely associated"));
+            assert_eq!(row.source_path.as_deref(), Some("obj/project.assets.json"));
+        }
+    }
 }

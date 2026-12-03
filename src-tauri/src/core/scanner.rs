@@ -15,10 +15,11 @@ use tokio::process::Command as AsyncCommand;
 use crate::Error;
 
 use super::models::{
-    DependencyCoverageReport, DependencyCoverageStatus, GrypeDbStatus, NormalizedFinding,
-    NormalizedRemediationEvidence, RemediationEvidenceQuality, RemediationEvidenceSource,
-    RemediationLocationKind, RemediationRelationship, RepoPackage, ScanOutput, ScannerAvailability,
-    ScannerVersions, SourceSnapshot, REMEDIATION_SCHEMA_VERSION,
+    DependencyCoverageReport, DependencyCoverageStatus, FindingMatchEvidence, GrypeDbStatus,
+    NormalizedFinding, NormalizedRemediationEvidence, RemediationEvidenceQuality,
+    RemediationEvidenceSource, RemediationLocationKind, RemediationRelationship, RepoPackage,
+    RepoSourceType, ScanOutput, ScannerAvailability, ScannerVersions, SourceSnapshot,
+    REMEDIATION_SCHEMA_VERSION,
 };
 use super::secure_fs::read_regular_text;
 #[cfg(unix)]
@@ -32,12 +33,14 @@ mod coverage;
 mod coverage_tests;
 mod grype_report;
 mod inputs;
+mod javascript;
 mod npm_coverage;
 mod npm_graph;
 mod nuget_advisories;
 mod nuget_coverage;
 mod nuget_manifest;
 mod nuget_version;
+mod project_input;
 mod python_graph;
 
 pub(crate) use artifact::scan_artifact;
@@ -110,9 +113,12 @@ pub(crate) async fn versions_cancellable(
 
 pub async fn scan_repository(
     path: &Path,
+    source_type: RepoSourceType,
     grype_db_cache_dir: Option<&Path>,
 ) -> Result<ScanOutput, Error> {
-    let output = scan_repository_with_progress(path, grype_db_cache_dir, |_| {}).await?;
+    let output =
+        scan_repository_with_build_graph(path, source_type, grype_db_cache_dir, None, |_| {})
+            .await?;
     if let Some(evidence) = &output.evidence {
         evidence.verify_source(path).await?;
     }
@@ -254,6 +260,7 @@ async fn git_output(path: &Path, args: &[&str], max_bytes: usize) -> Option<Vec<
     output.status.success().then_some(output.stdout)
 }
 
+#[cfg(test)]
 pub async fn scan_repository_with_progress<F>(
     path: &Path,
     grype_db_cache_dir: Option<&Path>,
@@ -262,11 +269,19 @@ pub async fn scan_repository_with_progress<F>(
 where
     F: FnMut(super::models::ScanActivityStage),
 {
-    scan_repository_with_build_graph(path, grype_db_cache_dir, None, on_stage).await
+    scan_repository_with_build_graph(
+        path,
+        RepoSourceType::Local,
+        grype_db_cache_dir,
+        None,
+        on_stage,
+    )
+    .await
 }
 
 pub(crate) async fn scan_repository_with_build_graph<F>(
     path: &Path,
+    source_type: RepoSourceType,
     grype_db_cache_dir: Option<&Path>,
     build_graph: Option<build_graph::BuildGraph>,
     mut on_stage: F,
@@ -291,7 +306,14 @@ where
         rejected_sources,
         package_proofs,
         audit,
-    } = inventory_repository(path, &syft, grype_db_cache_dir, build_graph.map(Arc::new)).await?;
+    } = inventory_repository(
+        path,
+        &syft,
+        grype_db_cache_dir,
+        build_graph.map(Arc::new),
+        source_type,
+    )
+    .await?;
     if !rejected_sources.is_empty() || !additional_artifacts.is_empty() {
         if !rejected_sources.is_empty() {
             // Rebuild the inventory from the same primary locations Grype sees.
@@ -512,17 +534,39 @@ impl ScanInventory {
         } = parse_cyclonedx_inventory(&cyclonedx)?;
         Arc::make_mut(&mut evidence.inputs)
             .select_cataloged_locks(&lock_sources, Arc::make_mut(&mut evidence.build_inputs))?;
+        let javascript = javascript::Projects::select(&evidence.inputs);
+        evidence.scope.javascript_locks = javascript
+            .selected_locks()
+            .map(|(project, lock)| {
+                (
+                    project.to_string_lossy().replace('\\', "/"),
+                    lock.to_string_lossy().replace('\\', "/"),
+                )
+            })
+            .collect();
+        evidence.scope.reclassified_projects = evidence
+            .inputs
+            .reclassified_projects()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .collect();
         let mut nuget = nuget.resolve(&evidence.inputs, companion.is_some())?;
         let mut audit = std::mem::take(&mut nuget.coverage);
         python_graph::verify(&evidence.inputs, &python, &mut audit);
-        bun_graph::verify(&evidence.inputs, &npm.versions, &mut audit);
+        bun_graph::verify(
+            &evidence.inputs,
+            &javascript,
+            &npm.versions,
+            &mut audit,
+            evidence.source_type,
+        );
         let mut additional_artifacts = npm_graph::verify(
             &evidence.inputs,
+            &javascript,
             &mut npm.versions,
             &mut audit,
             companion.is_some(),
         );
-        evidence.record_coverage_warnings(npm.verify(&evidence.inputs, &mut audit));
+        evidence.record_coverage_warnings(npm.verify(&evidence.inputs, &javascript, &mut audit));
         evidence.record_coverage_warnings(inputs::verify_cargo_and_python(
             &evidence.inputs,
             &cargo,
@@ -530,12 +574,18 @@ impl ScanInventory {
             &mut audit,
         ));
         audit.discover_unverified(&evidence.inputs);
-        audit.discover_lock_sources(&evidence.inputs, lock_sources);
+        audit.discover_lock_sources(&evidence.inputs, &javascript, lock_sources);
         audit.remove_rejected_proofs();
         additional_artifacts.append(&mut nuget.artifacts);
         if let Some(build_graph) = build_graph {
             if companion.is_some() {
-                match build_graph.apply(&evidence.inputs, &mut audit, &mut nuget) {
+                match build_graph.apply(
+                    &evidence.inputs,
+                    &javascript,
+                    &npm.versions,
+                    &mut audit,
+                    &mut nuget,
+                ) {
                     Ok(packages) => additional_artifacts.extend(packages),
                     Err(error) => evidence.record_coverage_warnings([error.to_string()]),
                 }
@@ -605,11 +655,13 @@ pub(crate) struct ScanEvidence {
     pub(crate) project_coverage: Option<DependencyCoverageReport>,
     pub(crate) finding_coverage: BTreeMap<String, FindingCoverage>,
     verified_requirements: BTreeMap<String, BTreeSet<String>>,
+    verified_sources: BTreeSet<String>,
     scan_wide_gap: bool,
     tool: PathBuf,
     exclusions: Vec<String>,
     build_inputs: Arc<BTreeSet<PathBuf>>,
     inputs: std::sync::Arc<inputs::ScanInputs>,
+    source_type: RepoSourceType,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,6 +678,12 @@ pub(crate) struct ScanScope {
     projects_with_build_graph: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     imported_scopes: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    javascript_locks: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    platform_projects: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reclassified_projects: BTreeSet<String>,
 }
 
 impl ScanScope {
@@ -637,11 +695,36 @@ impl ScanScope {
     pub(crate) fn covers(&self, previous: &Self) -> bool {
         self.catalog_covers(previous)
             && self.coverage_gaps.is_empty()
+            && self
+                .platform_projects
+                .is_subset(&previous.platform_projects)
             && previous.project_scopes.iter().all(|(project, targets)| {
-                self.project_scopes.get(project).is_none_or(|current| {
-                    targets.is_subset(current) && self.covers_imports(previous, project, targets)
-                })
+                !self.reclassified_projects.contains(project)
+                    && self.project_scopes.get(project).is_none_or(|current| {
+                        self.covers_javascript_lock(previous, project)
+                            && targets.is_subset(current)
+                            && self.covers_imports(previous, project, targets)
+                    })
             })
+    }
+
+    fn covers_javascript_lock(&self, previous: &Self, project: &str) -> bool {
+        self.javascript_locks.get(project) == previous.javascript_locks.get(project)
+    }
+
+    fn covers_target(&self, project: &str, current: &BTreeSet<String>, target: &str) -> bool {
+        current.contains(target)
+            || target
+                .strip_suffix(')')
+                .and_then(|target| target.split_once(" (local "))
+                .is_some_and(|(role, _)| {
+                    matches!(role, "JavaScript\0Runtime" | "JavaScript\0Development")
+                        && current.contains(role)
+                        && !self
+                            .imported_scopes
+                            .get(project)
+                            .is_some_and(|targets| targets.contains(role))
+                })
     }
 
     fn covers_imports(
@@ -682,6 +765,9 @@ impl ScanEvidence {
                 unverified_projects: BTreeSet::new(),
                 projects_with_build_graph: BTreeSet::new(),
                 imported_scopes: BTreeMap::new(),
+                javascript_locks: BTreeMap::new(),
+                platform_projects: BTreeSet::new(),
+                reclassified_projects: BTreeSet::new(),
             },
             default_scope: true,
             coverage_warnings: Vec::new(),
@@ -690,10 +776,12 @@ impl ScanEvidence {
             project_coverage: None,
             finding_coverage: BTreeMap::new(),
             verified_requirements: BTreeMap::new(),
+            verified_sources: BTreeSet::new(),
             scan_wide_gap: false,
             tool: PathBuf::from("syft"),
             exclusions: Vec::new(),
             build_inputs: Arc::default(),
+            source_type: RepoSourceType::Local,
             inputs: std::sync::Arc::new(
                 inputs::ScanInputs::capture(root, br#"{"files":[]}"#).unwrap(),
             ),
@@ -734,10 +822,12 @@ impl ScanEvidence {
             && self.scope.catalog_covers(previous)
             && (!coverage.unassigned || self.scope.covers(previous))
             && coverage.imported_targets.iter().all(|(project, targets)| {
-                self.scope
-                    .imported_scopes
-                    .get(project)
-                    .is_some_and(|verified| targets.is_subset(verified))
+                (self.scope.covers_javascript_lock(previous, project)
+                    && self
+                        .scope
+                        .imported_scopes
+                        .get(project)
+                        .is_some_and(|verified| targets.is_subset(verified)))
                     || (!self.inputs.includes(Path::new(project))
                         && !self.scope.project_scopes.contains_key(project))
             })
@@ -745,7 +835,18 @@ impl ScanEvidence {
                 let Some(current) = self.scope.project_scopes.get(project) else {
                     return !self.inputs.includes(Path::new(project));
                 };
-                let complete = !self.scope.unverified_projects.contains(project);
+                let same_lock = coverage.javascript_locks.get(project).map_or_else(
+                    || self.scope.covers_javascript_lock(previous, project),
+                    |locks| {
+                        locks.len() == 1
+                            && self.scope.javascript_locks.get(project) == locks.first()
+                    },
+                );
+                if !same_lock {
+                    return false;
+                }
+                let complete = !self.scope.unverified_projects.contains(project)
+                    && !self.scope.platform_projects.contains(project);
                 if previous.projects_with_build_graph.contains(project) {
                     let required = targets
                         .as_ref()
@@ -754,25 +855,39 @@ impl ScanEvidence {
                         self.scope.covers_imports(previous, project, required)
                     }) && (targets.is_some() || complete);
                 }
-                targets.as_ref().map_or(complete, |targets| {
-                    complete
-                        || targets.iter().all(|target| {
-                            current.contains(target)
-                                || target == "Python\0Requirements"
-                                    && self.verified_requirements.get(project).is_some_and(
-                                        |names| {
-                                            normalize_python_package_name(name)
-                                                .is_some_and(|name| names.contains(&name))
-                                        },
-                                    )
+                (targets.is_some() || complete)
+                    && targets
+                        .as_ref()
+                        .or_else(|| previous.project_scopes.get(project))
+                        .is_none_or(|targets| {
+                            targets.iter().all(|target| {
+                                self.scope.covers_target(project, current, target)
+                                    || target == "Python\0Requirements"
+                                        && self.verified_requirements.get(project).is_some_and(
+                                            |names| {
+                                                normalize_python_package_name(name)
+                                                    .is_some_and(|name| names.contains(&name))
+                                            },
+                                        )
+                            })
                         })
-                })
             })
+    }
+
+    pub(crate) fn covers_legacy_finding(&self, evidence: &FindingMatchEvidence) -> bool {
+        self.default_scope
+            && !evidence.requires_review()
+            && evidence
+                .relative_path
+                .as_ref()
+                .is_some_and(|path| self.verified_sources.contains(path))
     }
 
     fn record_project_coverage(&mut self, mut audit: coverage::CoverageAudit) {
         self.scope.project_scopes = audit.verified_scopes();
+        self.verified_sources = audit.verified_sources().map(str::to_owned).collect();
         self.scope.imported_scopes = audit.imported_scopes();
+        self.scope.platform_projects = std::mem::take(&mut audit.platform_projects);
         self.verified_requirements = std::mem::take(&mut audit.verified_requirements);
         let mut unresolved_targets = 0;
         let mut unknown_target_lists = 0;
@@ -797,7 +912,9 @@ impl ScanEvidence {
                 .coverage_gaps
                 .insert(super::hashing::sha256_hex(key.as_bytes()));
         }
-        self.default_scope &= self.scope.coverage_gaps.is_empty();
+        self.default_scope &= self.scope.coverage_gaps.is_empty()
+            && self.scope.platform_projects.is_empty()
+            && self.scope.reclassified_projects.is_empty();
         if unresolved_targets > 0 {
             self.coverage_warnings.push(format!("Dependency resolution could not be verified for {unresolved_targets} dependency scope(s). See the Coverage tab."));
         }
@@ -814,7 +931,8 @@ impl ScanEvidence {
                 root,
                 &self.tool,
                 &self.exclusions,
-                self.build_inputs.clone()
+                self.build_inputs.clone(),
+                self.source_type
             ),
         );
         let current = current?;
@@ -855,7 +973,8 @@ impl ScanEvidence {
                     root,
                     &self.tool,
                     &self.exclusions,
-                    self.build_inputs.clone()
+                    self.build_inputs.clone(),
+                    self.source_type
                 )
             );
             if config_after != config || after? != current {
@@ -895,6 +1014,9 @@ fn syft_scan_scope(config: &[u8]) -> Result<(ScanScope, Vec<String>), Error> {
         unverified_projects: BTreeSet::new(),
         projects_with_build_graph: BTreeSet::new(),
         imported_scopes: BTreeMap::new(),
+        javascript_locks: BTreeMap::new(),
+        platform_projects: BTreeSet::new(),
+        reclassified_projects: BTreeSet::new(),
     };
     Ok((scope, exclusions))
 }
@@ -904,6 +1026,7 @@ async fn scan_source_inputs(
     tool: &Path,
     exclusions: &[String],
     build_inputs: Arc<BTreeSet<PathBuf>>,
+    source_type: RepoSourceType,
 ) -> Result<inputs::ScanInputs, Error> {
     // Query the directory resolver used by Syft itself. Metadata retains the
     // logical path of a symlink, including when its target has another name.
@@ -928,7 +1051,12 @@ async fn scan_source_inputs(
     }
     let root = path.to_path_buf();
     crate::runtime::run_io(move || {
-        inputs::ScanInputs::capture_with_build_inputs(&root, &report.stdout, &build_inputs)
+        inputs::ScanInputs::capture_source(
+            &root,
+            &report.stdout,
+            &build_inputs,
+            source_type == RepoSourceType::Local,
+        )
     })
     .await
     .map_err(Error::Scanner)?
@@ -939,6 +1067,7 @@ async fn inventory_repository(
     tool: &Path,
     grype_cache: Option<&Path>,
     build_graph: Option<Arc<build_graph::BuildGraph>>,
+    source_type: RepoSourceType,
 ) -> Result<ScanInventory, Error> {
     let (config, defaults) = tokio::join!(
         active_syft_configuration(tool),
@@ -959,7 +1088,8 @@ async fn inventory_repository(
             .map(build_graph::BuildGraph::input_paths)
             .unwrap_or_default(),
     );
-    let inputs = scan_source_inputs(path, tool, &exclusions, build_inputs.clone()).await?;
+    let inputs =
+        scan_source_inputs(path, tool, &exclusions, build_inputs.clone(), source_type).await?;
     let mut evidence = ScanEvidence {
         default_scope,
         scope,
@@ -969,11 +1099,13 @@ async fn inventory_repository(
         project_coverage: None,
         finding_coverage: BTreeMap::new(),
         verified_requirements: BTreeMap::new(),
+        verified_sources: BTreeSet::new(),
         scan_wide_gap: false,
         tool: tool.to_path_buf(),
         exclusions,
         build_inputs,
         inputs: std::sync::Arc::new(inputs),
+        source_type,
     };
     if !evidence.exclusions.is_empty() {
         evidence.record_coverage_warnings([
@@ -2313,10 +2445,11 @@ mod tests {
             )
             .unwrap();
             let mut audit = coverage::CoverageAudit::default();
-            let mut warnings = parse_cyclonedx_inventory(&cdx)
-                .unwrap()
-                .npm
-                .verify(&inputs, &mut audit);
+            let mut warnings = parse_cyclonedx_inventory(&cdx).unwrap().npm.verify(
+                &inputs,
+                &javascript::Projects::select(&inputs),
+                &mut audit,
+            );
             warnings.extend(audit.unresolved_warnings().map(str::to_owned));
             (warnings, audit.into_report())
         };
@@ -2441,7 +2574,7 @@ for arg in "$@"; do
 done
 "#,
         );
-        let inventory = inventory_repository(&root, &tool, None, None)
+        let inventory = inventory_repository(&root, &tool, None, None, RepoSourceType::Local)
             .await
             .unwrap();
         assert!(inventory.packages.is_empty());
@@ -2450,7 +2583,7 @@ done
         assert!(arguments.contains("--exclude\n./example/package.json\n"));
 
         fs::write(root.join("package.json"), "{").unwrap();
-        let inventory = inventory_repository(&root, &tool, None, None)
+        let inventory = inventory_repository(&root, &tool, None, None, RepoSourceType::Local)
             .await
             .unwrap();
         let coverage = inventory.audit.into_report();
@@ -2498,14 +2631,16 @@ done
         )
         .unwrap();
 
-        let repaired = inventory_repository(&root, &tool, Some(&cache_dir), None)
-            .await
-            .unwrap();
+        let repaired =
+            inventory_repository(&root, &tool, Some(&cache_dir), None, RepoSourceType::Local)
+                .await
+                .unwrap();
         assert_eq!(repaired.packages.len(), 1);
         assert_eq!(repaired.packages[0].name, "example");
-        let reused = inventory_repository(&root, &tool, Some(&cache_dir), None)
-            .await
-            .unwrap();
+        let reused =
+            inventory_repository(&root, &tool, Some(&cache_dir), None, RepoSourceType::Local)
+                .await
+                .unwrap();
         assert_eq!(reused.packages, repaired.packages);
         assert_eq!(
             fs::read_to_string(temp.path().join("syft.calls")).unwrap(),

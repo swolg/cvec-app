@@ -2358,7 +2358,8 @@ done
     let result = fixture.service.rescan(1, &workspace.workspace.id).unwrap();
     let scan = result.workspace.rescan.unwrap();
     assert_eq!(scan.finding_count, 0);
-    assert_eq!(scan.not_detected, Some(1));
+    // This historical scan has neither a saved scope nor a known finding source.
+    assert_eq!(scan.not_detected, None);
     assert!(!scan.stale);
     assert!(scan.scanner_versions.contains("fixture-syft"));
     let canonical = fixture.db.repo_detail(1).unwrap();

@@ -446,6 +446,7 @@ impl NugetCoverage {
                 });
                 let mut failure_source = project_file.as_deref();
                 let mut fallback_failure = None;
+                let conventional_assets = folder.join("obj/project.assets.json");
                 let restored;
                 if let Some([(path, assets)]) = assets_by_project.get(*project).map(Vec::as_slice) {
                     if resolved.is_none() || lock_warning.is_some() {
@@ -492,10 +493,19 @@ impl NugetCoverage {
                             .rejected_sources
                             .insert(path.to_path_buf());
                     }
+                } else if resolved.is_none()
+                    && projects.len() == 1
+                    && inputs.includes(&conventional_assets)
+                {
+                    failure_source = Some(&conventional_assets);
+                    fallback_failure = Some(format!(
+                        "NuGet restore data in {} could not be uniquely associated with {}. Refresh this project's restore.",
+                        conventional_assets.display(), project.display()
+                    ));
                 }
                 if resolved.is_none() && project_file.is_none() {
-                    if let Some(failure) = fallback_failure {
-                        resolution.warnings.push(failure);
+                    if let Some(failure) = &fallback_failure {
+                        resolution.warnings.push(failure.clone());
                     } else {
                         resolution.coverage.warn_resolution(project, "NuGet", None, format!(
                             "NuGet dependency coverage for {} requires packages.lock.json, a current project.assets.json or an imported build graph for this project.",
@@ -594,9 +604,12 @@ impl NugetCoverage {
                     }
                 } else {
                     record_missing_targets(&mut resolution.coverage, project, &intent, || {
-                        let reason = "A current, project-specific NuGet restore is required.";
-                        failure_source.map_or(TargetEvidence::Missing(reason), |path| {
-                            TargetEvidence::Unverified(Some(path), reason)
+                        failure_source.map_or(TargetEvidence::Missing(
+                            "Provide packages.lock.json, a current project.assets.json, or an imported build graph for this target."
+                        ), |path| {
+                            TargetEvidence::Unverified(Some(path), fallback_failure.as_deref().unwrap_or(
+                                "The available NuGet data could not verify this target. Refresh its restore or import its resolved build graph."
+                            ))
                         })
                     });
                 }

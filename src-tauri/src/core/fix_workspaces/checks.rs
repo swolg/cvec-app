@@ -323,6 +323,8 @@ impl FixSession {
         let before = files::digest(&root)?;
         self.activity("Scanning the isolated worktree with Syft and Grype…")?;
         let owner = self.owner()?;
+        let repository_id = self.data.lock().expect("fix record").repository_id;
+        let source_type = owner.db.active_repository(repository_id)?.source_type;
         let cancelled = self.stopped.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -331,7 +333,7 @@ impl FixSession {
             let versions=super::super::scanner::versions_cancellable(cancelled.clone()).await?;
             if cancelled.load(Ordering::SeqCst) { return Err(Error::App("Workspace rescan stopped.".into())); }
             let output=tokio::select! {
-                result=super::super::scanner::scan_repository(&root,Some(&owner.scanner_cache))=>result,
+                result=super::super::scanner::scan_repository(&root,source_type,Some(&owner.scanner_cache))=>result,
                 _=async {loop {if cancelled.load(Ordering::SeqCst){break;}tokio::time::sleep(Duration::from_millis(50)).await;}}=>Err(Error::App("Workspace rescan stopped.".into())),
             }?;
             Ok::<_,Error>((versions,output))

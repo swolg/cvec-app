@@ -3,7 +3,7 @@
   "scope": "Declared licenses for all locked npm installations and Cargo packages, including development and non-macOS dependencies. No dependency source or binaries are bundled in this repository.",
   "lockfiles": {
     "package-lock.json": "032a9febb1a2adcc97540997faad14421563f534c4a47767fc1f54c86cedc1cf",
-    "src-tauri/Cargo.lock": "782f78a4d6134a5b9fdcbe3d048f033a1815be20defdd66cca791e655ce22254"
+    "src-tauri/Cargo.lock": "7cb428beb0d8b765264aeb53c9909b16516ee62b7d36dda6c27f598623727527"
   },
   "npm": [
     {
@@ -4542,7 +4542,7 @@
     },
     {
       "name": "pin-project-lite",
-      "version": "0.2.17",
+      "version": "0.2.19",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license": "Apache-2.0 OR MIT"
     },
