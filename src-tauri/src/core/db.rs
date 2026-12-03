@@ -4320,13 +4320,14 @@ impl Database {
              FROM vulnerabilities WHERE repo_id=?1 AND scan_run_id=?2",
         )?;
         let mut historical_coverage = connection.prepare_cached(
-            "SELECT finding_coverage_json FROM vulnerabilities
+            "SELECT finding_coverage_json, match_evidence_json FROM vulnerabilities
              WHERE repo_id=?1 AND scan_run_id=?2 AND fingerprint=?3",
         )?;
         let mut rows = statement.query(params![repo_id, previous])?;
         while let Some(row) = rows.next()? {
             let fingerprint: String = row.get(0)?;
             let saved_basis: Option<String> = row.get(1)?;
+            let match_evidence: Option<String> = row.get(2)?;
             let basis = saved_basis
                 .as_deref()
                 .map(serde_json::from_str::<Vec<i64>>)
@@ -4343,21 +4344,27 @@ impl Database {
                         entry.insert(Self::stored_scan_scope(connection, repo_id, basis_run)?)
                     }
                 };
-                let saved_coverage: Option<String> = if basis_run == previous {
-                    row.get(3)?
-                } else {
-                    historical_coverage
-                        .query_row(params![repo_id, basis_run, fingerprint], |row| row.get(0))
-                        .optional()?
-                        .flatten()
-                };
+                let (saved_coverage, saved_match): (Option<String>, Option<String>) =
+                    if basis_run == previous {
+                        (row.get(3)?, match_evidence.clone())
+                    } else {
+                        historical_coverage
+                            .query_row(params![repo_id, basis_run, fingerprint], |row| {
+                                Ok((row.get(0)?, row.get(1)?))
+                            })
+                            .optional()?
+                            .unwrap_or_default()
+                    };
                 let coverage = saved_coverage
                     .as_deref()
                     .map(serde_json::from_str)
                     .transpose()?;
                 let covered = match scope {
                     Some(Some(scope)) => evidence.covers_finding(scope, coverage.as_ref(), &name),
-                    Some(None) => evidence.default_scope,
+                    Some(None) => saved_match
+                        .as_deref()
+                        .and_then(|value| serde_json::from_str(value).ok())
+                        .is_some_and(|source| evidence.covers_legacy_finding(&source)),
                     None => false,
                 };
                 if !covered {
@@ -4367,7 +4374,7 @@ impl Database {
                         && coverage.as_ref() == current_coverage;
                 }
             }
-            visit(&fingerprint, row.get(2)?, pending, equivalent_pending)?;
+            visit(&fingerprint, match_evidence, pending, equivalent_pending)?;
         }
         Ok(())
     }

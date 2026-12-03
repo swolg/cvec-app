@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use deno_semver::npm::{parse_npm_version, parse_npm_version_req};
 use jsonc_parser::{parse_to_serde_value, ParseOptions};
@@ -7,20 +7,14 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::coverage::{CoverageAudit, TargetEvidence};
-use super::inputs::{is_project_input, CatalogedVersions, ScanInputs, MAX_LOCKFILE_BYTES};
+use super::inputs::{CatalogedVersions, ScanInputs, MAX_LOCKFILE_BYTES};
+use super::javascript::Projects;
 use super::npm_coverage::registry_dependency;
 use super::npm_graph::{valid_package_name, workspace_matches};
 use super::MAX_SUPPORTED_MANIFEST_BYTES;
-use crate::core::models::CoveredPackage;
+use crate::core::models::{CoveredPackage, RepoSourceType};
 
 const MAX_PACKAGES: usize = 50_000;
-const OTHER_LOCKS: [&str; 4] = [
-    "npm-shrinkwrap.json",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-];
-
 type Specifiers = BTreeMap<String, String>;
 
 #[derive(Deserialize)]
@@ -41,7 +35,6 @@ struct BunLock {
 struct Project {
     name: Option<String>,
     version: Option<String>,
-    package_manager: Option<String>,
     workspaces: Option<Value>,
     overrides: Option<Specifiers>,
     resolutions: Option<Specifiers>,
@@ -60,9 +53,13 @@ struct Dependencies {
     peer_dependencies: Specifiers,
     peer_dependencies_meta: BTreeMap<String, Value>,
     optional_peers: BTreeSet<String>,
-    os: Vec<String>,
-    cpu: Vec<String>,
-    libc: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Required,
+    Optional,
+    OptionalPeer,
 }
 
 impl Dependencies {
@@ -96,26 +93,32 @@ impl Dependencies {
         .flatten()
     }
 
-    fn edges(&self, development: bool) -> impl Iterator<Item = (&str, &str, bool)> {
+    fn edges(&self, development: bool) -> impl Iterator<Item = (&str, &str, Edge)> {
         self.dependencies
             .iter()
             .filter(|(name, _)| !self.optional_dependencies.contains_key(*name))
-            .map(|(name, request)| (name.as_str(), request.as_str(), false))
+            .map(|(name, request)| (name.as_str(), request.as_str(), Edge::Required))
             .chain(
                 self.optional_dependencies
                     .iter()
-                    .map(|(name, request)| (name.as_str(), request.as_str(), true)),
+                    .map(|(name, request)| (name.as_str(), request.as_str(), Edge::Optional)),
             )
-            .chain(
-                self.peer_dependencies.iter().map(|(name, request)| {
-                    (name.as_str(), request.as_str(), self.optional_peer(name))
-                }),
-            )
+            .chain(self.peer_dependencies.iter().map(|(name, request)| {
+                (
+                    name.as_str(),
+                    request.as_str(),
+                    if self.optional_peer(name) {
+                        Edge::OptionalPeer
+                    } else {
+                        Edge::Required
+                    },
+                )
+            }))
             .chain(
                 self.dev_dependencies
                     .iter()
                     .filter(move |_| development)
-                    .map(|(name, request)| (name.as_str(), request.as_str(), false)),
+                    .map(|(name, request)| (name.as_str(), request.as_str(), Edge::Required)),
             )
     }
 }
@@ -126,10 +129,11 @@ struct Workspace<'a> {
     location: &'a str,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum GraphError {
     Conflicting(&'static str),
     Unverified(&'static str),
+    Platform(String),
 }
 
 const STALE_PROJECT: GraphError = GraphError::Conflicting(
@@ -144,27 +148,32 @@ const UNSUPPORTED_SOURCE: GraphError = GraphError::Unverified(
     "This Bun resolution uses a source or platform condition that needs additional build evidence.",
 );
 
-pub(super) fn verify(inputs: &ScanInputs, catalog: &CatalogedVersions, audit: &mut CoverageAudit) {
-    for source in inputs.paths().filter(|path| {
-        is_project_input(path) && path.file_name().is_some_and(|name| name == "bun.lock")
-    }) {
+pub(super) fn verify(
+    inputs: &ScanInputs,
+    projects: &Projects,
+    catalog: &CatalogedVersions,
+    audit: &mut CoverageAudit,
+    source_type: RepoSourceType,
+) {
+    let platform = (source_type == RepoSourceType::Local).then(Platform::host);
+    for source in inputs
+        .paths()
+        .filter(|path| inputs.is_project(path) && path.ends_with("bun.lock") && projects.uses(path))
+    {
         let root = source.parent().unwrap_or_else(|| Path::new(""));
         let project_path = root.join("package.json");
         let Some(project) = read_project(inputs, &project_path) else {
             continue;
         };
-        if project.package_manager.as_deref().map_or_else(
-            || has_other_lock(inputs, root),
-            |manager| !manager.starts_with("bun@"),
-        ) {
-            continue;
-        }
+        let record_unresolved = |audit: &mut CoverageAudit, evidence: TargetEvidence<'_>| {
+            audit.record(&project_path, "JavaScript", "Runtime", evidence.clone());
+            if !project.dependencies.dev_dependencies.is_empty() {
+                audit.record(&project_path, "JavaScript", "Development", evidence);
+            }
+        };
         let Some(lock) = read_lock(inputs, source) else {
-            audit.rejected_sources.insert(source.to_path_buf());
-            audit.record(
-                &project_path,
-                "JavaScript",
-                "Runtime",
+            record_unresolved(
+                audit,
                 TargetEvidence::Unverified(
                     Some(source),
                     "bun.lock could not be read as a supported text lockfile.",
@@ -175,10 +184,8 @@ pub(super) fn verify(inputs: &ScanInputs, catalog: &CatalogedVersions, audit: &m
         if !matches!(lock.lockfile_version, 0..=2)
             || !matches!(lock.config_version, None | Some(0..=1))
         {
-            audit.record(
-                &project_path,
-                "JavaScript",
-                "Runtime",
+            record_unresolved(
+                audit,
                 TargetEvidence::Unverified(
                     Some(source),
                     "This version of the Bun lockfile is unsupported.",
@@ -188,10 +195,8 @@ pub(super) fn verify(inputs: &ScanInputs, catalog: &CatalogedVersions, audit: &m
         }
         let Some(locked_root) = lock.workspaces.get("") else {
             audit.rejected_sources.insert(source.to_path_buf());
-            audit.record(
-                &project_path,
-                "JavaScript",
-                "Runtime",
+            record_unresolved(
+                audit,
                 TargetEvidence::Conflicting(source, "bun.lock has no entry for its root project."),
             );
             continue;
@@ -221,19 +226,13 @@ pub(super) fn verify(inputs: &ScanInputs, catalog: &CatalogedVersions, audit: &m
                 continue;
             }
             let directory = root.join(importer);
-            if inputs.includes(&directory.join("bun.lock")) || has_other_lock(inputs, &directory) {
+            let path = directory.join("package.json");
+            if !projects.selected(&path, source) {
                 continue;
             }
-            let Some(project) = read_project(inputs, &directory.join("package.json")) else {
+            let Some(project) = read_project(inputs, &path) else {
                 continue;
             };
-            if project
-                .package_manager
-                .as_deref()
-                .is_some_and(|manager| !manager.starts_with("bun@"))
-            {
-                continue;
-            }
             let Some(name) = locked
                 .name
                 .as_deref()
@@ -253,29 +252,80 @@ pub(super) fn verify(inputs: &ScanInputs, catalog: &CatalogedVersions, audit: &m
                 },
             );
         }
+        let mut conflicting = false;
+        let mut other_evidence = false;
         for (relative, workspace) in &workspaces {
             let project = root.join(relative).join("package.json");
+            if !projects.selected(&project, source) {
+                continue;
+            }
             let has_dev = !workspace.project.dependencies.dev_dependencies.is_empty()
                 || !workspace.locked.dependencies.dev_dependencies.is_empty();
             for (target, development) in [("Runtime", false), ("Development", true)] {
                 if development && !has_dev {
                     continue;
                 }
-                let resolved = configuration.and_then(|()| {
-                    lock.graph(workspace, development, &workspaces, source, catalog)
+                let resolved = configuration.clone().and_then(|()| {
+                    lock.graph(
+                        workspace,
+                        development,
+                        &workspaces,
+                        source,
+                        catalog,
+                        platform,
+                    )
                 });
-                let evidence = match resolved {
-                    Ok(packages) => TargetEvidence::Verified { source, packages },
+                match resolved {
+                    Ok((packages, conditional)) => {
+                        other_evidence = true;
+                        let target = if conditional {
+                            audit.record_platform_target(&project, target, true);
+                            platform
+                                .expect("a verified platform condition has a platform")
+                                .target(target)
+                        } else {
+                            target.to_owned()
+                        };
+                        audit.record(
+                            &project,
+                            "JavaScript",
+                            &target,
+                            TargetEvidence::Verified { source, packages },
+                        );
+                    }
                     Err(GraphError::Conflicting(reason)) => {
-                        audit.rejected_sources.insert(source.to_path_buf());
-                        TargetEvidence::Conflicting(source, reason)
+                        conflicting = true;
+                        audit.record(
+                            &project,
+                            "JavaScript",
+                            target,
+                            TargetEvidence::Conflicting(source, reason),
+                        );
                     }
                     Err(GraphError::Unverified(reason)) => {
-                        TargetEvidence::Unverified(Some(source), reason)
+                        other_evidence = true;
+                        audit.record(
+                            &project,
+                            "JavaScript",
+                            target,
+                            TargetEvidence::Unverified(Some(source), reason),
+                        );
                     }
-                };
-                audit.record(&project, "JavaScript", target, evidence);
+                    Err(GraphError::Platform(reason)) => {
+                        other_evidence = true;
+                        audit.record_platform_target(&project, target, false);
+                        audit.record(
+                            &project,
+                            "JavaScript",
+                            target,
+                            TargetEvidence::Unverified(Some(source), &reason),
+                        );
+                    }
+                }
             }
+        }
+        if conflicting && !other_evidence {
+            audit.rejected_sources.insert(source.to_path_buf());
         }
     }
 }
@@ -305,10 +355,148 @@ fn read_lock(inputs: &ScanInputs, path: &Path) -> Option<BunLock> {
     .ok()
 }
 
-fn has_other_lock(inputs: &ScanInputs, root: &Path) -> bool {
-    OTHER_LOCKS
+pub(super) fn workspace_members(
+    inputs: &ScanInputs,
+    source: &Path,
+    manifests: &BTreeMap<&Path, Value>,
+) -> BTreeSet<PathBuf> {
+    let Some(root) = source.parent() else {
+        return BTreeSet::new();
+    };
+    let Some(config) = manifests
+        .get(root)
+        .and_then(|manifest| manifest.get("workspaces"))
+    else {
+        return BTreeSet::new();
+    };
+    let Some(lock) = read_lock(inputs, source) else {
+        return BTreeSet::new();
+    };
+    lock.workspaces
         .iter()
-        .any(|name| inputs.includes(&root.join(name)))
+        .filter_map(|(relative, locked)| {
+            let path = Path::new(relative);
+            let name = locked
+                .name
+                .as_deref()
+                .filter(|name| valid_package_name(name))?;
+            let directory = root.join(path);
+            (!relative.is_empty()
+                && !relative.contains('\\')
+                && path
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                && workspace_matches(config, path) == Some(true)
+                && lock.workspace_link(name) == Some((name, relative.as_str()))
+                && manifests
+                    .get(directory.as_path())
+                    .and_then(|m| m["name"].as_str())
+                    == Some(name))
+            .then_some(directory)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct Platform {
+    os: &'static str,
+    cpu: &'static str,
+    libc: Option<&'static str>,
+}
+
+impl Platform {
+    fn host() -> Self {
+        Self {
+            os: match std::env::consts::OS {
+                "macos" => "darwin",
+                "windows" => "win32",
+                other => other,
+            },
+            cpu: match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                "x86_64" => "x64",
+                "x86" => "ia32",
+                other => other,
+            },
+            libc: if cfg!(all(target_os = "linux", target_env = "gnu")) {
+                Some("glibc")
+            } else if cfg!(all(target_os = "linux", target_env = "musl")) {
+                Some("musl")
+            } else {
+                None
+            },
+        }
+    }
+
+    fn target(self, role: &str) -> String {
+        match self.libc {
+            Some(libc) => format!("{role} (local {}/{}/{libc})", self.os, self.cpu),
+            None => format!("{role} (local {}/{})", self.os, self.cpu),
+        }
+    }
+}
+
+fn applicability(
+    package: &str,
+    info: &Value,
+    target: Option<Platform>,
+) -> Result<(bool, bool), GraphError> {
+    let mut conditional = false;
+    let mut excludes = false;
+    let mut unknown = None;
+    for (field, actual) in [
+        ("os", target.map(|platform| platform.os)),
+        ("cpu", target.map(|platform| platform.cpu)),
+        ("libc", target.and_then(|platform| platform.libc)),
+    ] {
+        let Some(entries) = info.get(field) else {
+            continue;
+        };
+        let entries = if entries.is_string() {
+            std::slice::from_ref(entries)
+        } else {
+            entries.as_array().map(Vec::as_slice).ok_or_else(|| {
+                GraphError::Platform(format!(
+                    "Unsupported Bun platform field {field} for {package}."
+                ))
+            })?
+        };
+        if entries.is_empty() {
+            continue;
+        }
+        conditional = true;
+        let mut matches = false;
+        let mut positive = false;
+        for value in entries {
+            let rule = value
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != "!" && !s.contains(char::is_whitespace))
+                .ok_or_else(|| {
+                    GraphError::Platform(format!(
+                        "Unsupported Bun platform field {field} for {package}."
+                    ))
+                })?;
+            if let Some(excluded) = rule.strip_prefix('!') {
+                excludes |= Some(excluded) == actual || excluded == "any";
+            } else {
+                positive = true;
+                matches |= Some(rule) == actual || rule == "any";
+            }
+        }
+        if actual.is_none() {
+            unknown = Some(field);
+        } else {
+            excludes |= positive && !matches;
+        }
+    }
+    if !excludes {
+        if let Some(field) = unknown {
+            return Err(GraphError::Platform(format!(
+                "Bun dependency {package} requires a build target with a known {field}."
+            )));
+        }
+    }
+    Ok((!excludes, conditional))
 }
 
 impl BunLock {
@@ -358,10 +546,12 @@ impl BunLock {
         workspaces: &'a BTreeMap<&str, Workspace<'a>>,
         source: &Path,
         catalog: &CatalogedVersions,
-    ) -> Result<BTreeSet<CoveredPackage>, GraphError> {
+        platform: Option<Platform>,
+    ) -> Result<(BTreeSet<CoveredPackage>, bool), GraphError> {
         let mut pending = vec![Pending::Workspace(workspace, development)];
         let mut visited = BTreeSet::from([workspace.location]);
         let mut covered = BTreeSet::new();
+        let mut conditional = false;
         while let Some(node) = pending.pop() {
             let (location, project, locked, dev);
             match &node {
@@ -379,7 +569,7 @@ impl BunLock {
                         (*placement, dependencies.as_ref(), None, false);
                 }
             }
-            for (name, original_request, optional) in project
+            for (name, original_request, edge) in project
                 .edges(dev)
                 .chain(locked.into_iter().flat_map(|locked| locked.edges(dev)))
             {
@@ -391,7 +581,7 @@ impl BunLock {
                     .get(name)
                     .map_or(original_request, String::as_str);
                 let Some((key, selection)) = self.resolve(location, name) else {
-                    if optional {
+                    if edge == Edge::OptionalPeer {
                         continue;
                     }
                     return Err(INCOMPLETE_GRAPH);
@@ -421,6 +611,14 @@ impl BunLock {
                     if !registry.is_string() || parse_npm_version(resolved).is_err() {
                         return Err(UNSUPPORTED_SOURCE);
                     }
+                    let (applies, platform_bound) = applicability(actual_name, info, platform)?;
+                    conditional |= platform_bound;
+                    if !applies {
+                        if edge != Edge::Required {
+                            continue;
+                        }
+                        return Err(GraphError::Platform(format!("Required Bun dependency {actual_name} is incompatible with the build target.")));
+                    }
                     validate_version(name, request, actual_name, resolved)?;
                     if !catalog.covers(source, actual_name, resolved) {
                         return Err(INCOMPLETE_GRAPH);
@@ -428,12 +626,6 @@ impl BunLock {
                     if visited.insert(key) {
                         let dependencies: Dependencies =
                             serde_json::from_value(info.clone()).map_err(|_| INCOMPLETE_GRAPH)?;
-                        if !dependencies.os.is_empty()
-                            || !dependencies.cpu.is_empty()
-                            || !dependencies.libc.is_empty()
-                        {
-                            return Err(UNSUPPORTED_SOURCE);
-                        }
                         covered.insert(CoveredPackage {
                             name: actual_name.to_owned(),
                             version: resolved.to_owned(),
@@ -443,7 +635,7 @@ impl BunLock {
                 }
             }
         }
-        Ok(covered)
+        Ok((covered, conditional))
     }
 
     fn resolve(&self, from: &str, name: &str) -> Option<(&str, &Vec<Value>)> {
@@ -569,4 +761,112 @@ fn validate_version(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const MAC: Platform = Platform {
+        os: "darwin",
+        cpu: "arm64",
+        libc: None,
+    };
+    const LINUX: Platform = Platform {
+        os: "linux",
+        cpu: "x64",
+        libc: Some("glibc"),
+    };
+
+    #[test]
+    fn checks_bun_scalar_list_exclusions_and_unknown_platform_dimensions() {
+        for rule in [
+            json!({"os":"darwin"}),
+            json!({"os":["darwin"]}),
+            json!({"os":"!linux"}),
+        ] {
+            assert!(matches!(
+                applicability("fsevents", &rule, Some(MAC)),
+                Ok((true, true))
+            ));
+            assert!(matches!(
+                applicability("fsevents", &rule, Some(LINUX)),
+                Ok((false, true))
+            ));
+            assert!(
+                matches!(applicability("fsevents", &rule, None), Err(GraphError::Platform(reason)) if reason.contains("known os"))
+            );
+        }
+        let platform = json!({"os":["linux"], "cpu":["!arm64","x64"], "libc":"glibc"});
+        assert!(matches!(
+            applicability("example", &platform, Some(LINUX)),
+            Ok((true, true))
+        ));
+        assert!(matches!(
+            applicability("example", &platform, Some(MAC)),
+            Ok((false, true))
+        ));
+        assert!(matches!(
+            applicability(
+                "example",
+                &platform,
+                Some(Platform {
+                    libc: Some("musl"),
+                    ..LINUX
+                })
+            ),
+            Ok((false, true))
+        ));
+        assert!(
+            matches!(applicability("example", &json!({"cpu":false}), Some(MAC)), Err(GraphError::Platform(reason)) if reason.contains("cpu"))
+        );
+    }
+
+    #[test]
+    fn only_a_provably_inapplicable_optional_bun_package_can_be_skipped() {
+        let path = Path::new("bun.lock");
+        for (optional, pinned, target, expected_count) in [
+            (true, true, Some(MAC), Some(1)),
+            (true, true, Some(LINUX), Some(0)),
+            (false, true, Some(LINUX), None),
+            (true, false, Some(MAC), None),
+            (false, false, Some(MAC), None),
+            (true, true, None, None),
+        ] {
+            let group = if optional {
+                "optionalDependencies"
+            } else {
+                "dependencies"
+            };
+            let project_data = json!({group: {"fsevents":"2.3.3"}});
+            let lock: BunLock = serde_json::from_value(json!({
+                "lockfileVersion":2, "workspaces":{"":project_data},
+                "packages":{"fsevents":["fsevents@2.3.3","",{"os":"darwin"},""]}
+            }))
+            .unwrap();
+            let workspace = Workspace {
+                project: serde_json::from_value(project_data).unwrap(),
+                locked: &lock.workspaces[""],
+                location: "",
+            };
+            let mut catalog = CatalogedVersions::default();
+            if pinned {
+                catalog.record(
+                    "fsevents",
+                    "2.3.3",
+                    &json!({"properties":[{"name":"syft:location:0:path","value":"/bun.lock"}]}),
+                );
+            }
+            let graph = lock.graph(&workspace, true, &BTreeMap::new(), path, &catalog, target);
+            assert_eq!(
+                graph.ok().map(|(packages, conditional)| {
+                    assert!(conditional);
+                    packages.len()
+                }),
+                expected_count
+            );
+        }
+    }
 }

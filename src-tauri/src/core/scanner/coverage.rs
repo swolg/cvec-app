@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::inputs::{is_project_input, ScanInputs};
+use super::inputs::ScanInputs;
 use crate::core::models::{
     CoveredPackage, DependencyCoverageReport, DependencyCoverageStatus as Status,
     DependencyTargetCoverage, NormalizedFinding,
@@ -27,6 +27,8 @@ pub(super) struct CoverageAudit {
     pub(super) rejected_sources: BTreeSet<PathBuf>,
     proofs: PackageProofs,
     pub(super) verified_requirements: BTreeMap<String, BTreeSet<String>>,
+    pub(super) platform_projects: BTreeSet<String>,
+    platform_dependent_targets: BTreeSet<TargetKey>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +38,8 @@ pub(crate) struct FindingCoverage {
     pub(super) unassigned: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) imported_targets: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) javascript_locks: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl FindingCoverage {
@@ -84,6 +88,18 @@ impl CoverageSources<'_> {
             coverage.unassigned = true;
             return;
         };
+        let javascript_lock = Path::new(path)
+            .file_name()
+            .is_some_and(|name| super::javascript::lockfiles().any(|lock| name == lock));
+        let record_lock = |coverage: &mut FindingCoverage, target: &DependencyTargetCoverage| {
+            if javascript_lock && target.ecosystem == "JavaScript" {
+                coverage
+                    .javascript_locks
+                    .entry(target.project_path.clone())
+                    .or_default()
+                    .insert(path.to_owned());
+            }
+        };
         let mut mapped = false;
         for target in targets {
             // A shared source can cover multiple targets. A bounded preview can
@@ -101,6 +117,7 @@ impl CoverageSources<'_> {
                 })
             {
                 mapped = true;
+                record_lock(coverage, target);
                 let scopes = coverage
                     .projects
                     .entry(target.project_path.clone())
@@ -116,6 +133,7 @@ impl CoverageSources<'_> {
             // The catalog also includes packages outside the validated graph.
             // Keep their source projects in scope until each is fully verified.
             for target in targets {
+                record_lock(coverage, target);
                 coverage.projects.insert(target.project_path.clone(), None);
             }
         }
@@ -161,6 +179,7 @@ pub(super) fn remove_rejected_sources(catalog: &mut Value, rejected: &BTreeSet<P
     }
 }
 
+#[derive(Clone)]
 pub(super) enum TargetEvidence<'a> {
     Verified {
         source: &'a Path,
@@ -172,6 +191,26 @@ pub(super) enum TargetEvidence<'a> {
 }
 
 impl CoverageAudit {
+    pub(super) fn record_platform_target(&mut self, project: &Path, target: &str, local: bool) {
+        let key = target_key(project, "JavaScript", Some(target));
+        if local {
+            self.platform_projects.insert(key.0.clone());
+        }
+        self.platform_dependent_targets.insert(key);
+    }
+
+    pub(super) fn requires_platform(&self, project: &Path, ecosystem: &str, target: &str) -> bool {
+        self.platform_dependent_targets
+            .contains(&target_key(project, ecosystem, Some(target)))
+    }
+
+    pub(super) fn associate_lock(&mut self, project: &Path, lock: &Path) {
+        self.lock_owners
+            .entry(project.to_string_lossy().replace('\\', "/"))
+            .or_default()
+            .insert(lock.to_string_lossy().replace('\\', "/"));
+    }
+
     pub(super) fn record(
         &mut self,
         project: &Path,
@@ -283,13 +322,21 @@ impl CoverageAudit {
 
     pub(super) fn verified_scopes(&self) -> BTreeMap<String, BTreeSet<String>> {
         let mut projects = BTreeMap::<String, BTreeSet<String>>::new();
-        for target in self.targets.values().chain(&self.static_sources) {
+        for target in self.targets.values() {
             let scopes = projects.entry(target.project_path.clone()).or_default();
             if target.status == Status::Verified {
                 scopes.insert(scope_key(target));
             }
         }
         projects
+    }
+
+    pub(super) fn verified_sources(&self) -> impl Iterator<Item = &str> {
+        self.targets
+            .values()
+            .filter(|target| target.status == Status::Verified)
+            .filter_map(|target| target.source_path.as_deref())
+            .filter(|source| *source != super::build_graph::IMPORTED_SOURCE)
     }
 
     pub(super) fn sources(&self) -> CoverageSources<'_> {
@@ -334,7 +381,8 @@ impl CoverageAudit {
     pub(super) fn imported_scopes(&self) -> BTreeMap<String, BTreeSet<String>> {
         let mut scopes = BTreeMap::<_, BTreeSet<_>>::new();
         for target in self.targets.values().filter(|target| {
-            target.source_path.as_deref() == Some(super::build_graph::IMPORTED_SOURCE)
+            target.status == Status::Verified
+                && target.source_path.as_deref() == Some(super::build_graph::IMPORTED_SOURCE)
         }) {
             scopes
                 .entry(target.project_path.clone())
@@ -368,7 +416,7 @@ impl CoverageAudit {
     }
 
     pub(super) fn discover_unverified(&mut self, inputs: &ScanInputs) {
-        for path in inputs.paths().filter(|path| is_project_input(path)) {
+        for path in inputs.paths().filter(|path| inputs.is_project(path)) {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -397,7 +445,7 @@ impl CoverageAudit {
                 names
                     .iter()
                     .map(|name| path.with_file_name(name))
-                    .find(|p| inputs.includes(p))
+                    .find(|p| inputs.includes(p) && inputs.is_project(p))
             };
             let project = sibling(files.manifests).or_else(|| {
                 (name == "Package.resolved")
@@ -416,10 +464,7 @@ impl CoverageAudit {
                     .iter()
                     .any(|lock| lock.eq_ignore_ascii_case(name))
             {
-                self.lock_owners
-                    .entry(project.to_string_lossy().replace('\\', "/"))
-                    .or_default()
-                    .insert(path.to_string_lossy().replace('\\', "/"));
+                self.associate_lock(project, path);
             }
             if !self.has_project(project, files.ecosystem) {
                 let source = sibling(files.locks);
@@ -437,14 +482,16 @@ impl CoverageAudit {
     pub(super) fn discover_lock_sources(
         &mut self,
         inputs: &ScanInputs,
+        javascript: &super::javascript::Projects,
         sources: BTreeMap<PathBuf, String>,
     ) {
         let owners = self.sources();
         let unassigned: Vec<_> = sources
             .into_iter()
             .filter(|(path, _)| {
-                is_project_input(path)
+                inputs.is_project(path)
                     && inputs.includes(path)
+                    && !javascript.owns_lock(path)
                     && !self.rejected_sources.contains(path)
                     && !owners
                         .by_path

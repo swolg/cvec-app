@@ -306,7 +306,7 @@ describe("RepositoryWorkspace", () => {
     const coverage = within(screen.getByRole("region", { name: "Scan coverage" }));
     expect(coverage.getByText("Coverage incomplete")).toBeInTheDocument();
     expect(coverage.getByText(/The stored scan evidence is incomplete/)).toBeInTheDocument();
-    expect(coverage.queryByText(/The latest scan recorded complete dependency evidence/)).not.toBeInTheDocument();
+    expect(coverage.queryByText(/The latest scan verified the dependency scopes/)).not.toBeInTheDocument();
   });
 
   it.each(["missing", "target_list_unknown"] as const)("shows build evidence with a %s coverage gap", async (status) => {

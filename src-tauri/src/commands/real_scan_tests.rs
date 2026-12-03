@@ -207,6 +207,7 @@ async fn real_scans_preserve_and_reconcile_sqlite_findings() {
     let versions = scanner::versions().unwrap();
     println!("{} / {}", versions.syft, versions.grype);
     check_project_coverage_reconciliation(root, &cache, &versions).await;
+    check_ambiguous_lock_history_and_release_inputs(root, &cache, &versions).await;
     check_missing_npm_optional_pin(root, &cache, &versions).await;
     check_transitive_nuget_lock(root, &cache, &versions).await;
     check_project_discovery_and_graph_inputs(root, &cache, &versions).await;
@@ -247,7 +248,7 @@ async fn real_scans_preserve_and_reconcile_sqlite_findings() {
     assert_partial_scan(&npm, &baseline, partial, "excludes files");
 
     fs::write(&config, "exclude: ['./apps/?/**']\n").unwrap();
-    let report = scanner::scan_repository(&npm.path, Some(&cache))
+    let report = scanner::scan_repository(&npm.path, RepoSourceType::Local, Some(&cache))
         .await
         .unwrap();
     assert!(report.findings.is_empty());
@@ -295,6 +296,18 @@ async fn real_scans_preserve_and_reconcile_sqlite_findings() {
     fs::remove_file(config).unwrap();
 
     write_npm("4.17.21");
+    let original_project = npm.path.join("apps/ä");
+    let other_project = npm.path.join("apps/replacement");
+    fs::rename(&original_project, &other_project).unwrap();
+    let different_scope = npm.scan(&cache, &versions, async |_| {}).await.unwrap();
+    assert_eq!(different_scope.resolved_findings, 0);
+    let changed = npm.detail();
+    let remaining = open_fingerprints(&changed);
+    assert!(open_fingerprints(&baseline)
+        .iter()
+        .all(|fingerprint| remaining.contains(fingerprint)));
+    fs::rename(&other_project, &original_project).unwrap();
+
     let changes = npm.scan(&cache, &versions, async |_| {}).await.unwrap();
     let updated = npm.detail();
     assert!(changes.resolved_findings > 0);
@@ -795,7 +808,7 @@ async fn check_project_coverage_reconciliation(
             .as_ref()
             .unwrap()
             .project_coverage_complete,
-        Some(false)
+        Some(cfg!(target_os = "macos"))
     );
 
     bun.write("bun.lock", "{");
@@ -883,7 +896,7 @@ async fn check_project_coverage_reconciliation(
     let incomplete = assert_partial_scan(&mixed, &baseline, changes, "apps/admin/package.json");
 
     replace_lodash("apps/admin");
-    let patched = scanner::scan_repository(&mixed.path, Some(cache))
+    let patched = scanner::scan_repository(&mixed.path, RepoSourceType::Local, Some(cache))
         .await
         .unwrap();
     let db = Database::new(mixed.database.clone()).unwrap();
@@ -913,6 +926,81 @@ async fn check_project_coverage_reconciliation(
     assert!(remaining.findings.iter().any(
         |finding| finding.package_name == "openssl" && finding.state == RepoFindingState::Open
     ));
+}
+
+async fn check_ambiguous_lock_history_and_release_inputs(
+    root: &Path,
+    cache: &Path,
+    versions: &ScannerVersions,
+) {
+    let repo = TestRepo::new(root, "lock-choice-and-release-inputs");
+    repo.write(
+        "package.json",
+        &LODASH_MANIFEST.replace("VERSION", "4.17.20"),
+    );
+    repo.write("package-lock.json", &NPM_LOCK.replace("VERSION", "4.17.20"));
+    repo.scan(cache, versions, async |_| {}).await.unwrap();
+    let baseline = repo.detail();
+    assert!(open_fingerprints(&baseline).len() >= 4);
+
+    let manifest = LODASH_MANIFEST
+        .replace("lodash", "is-number")
+        .replace("VERSION", "7.0.0");
+    repo.write("package.json", &manifest);
+    repo.write(
+        "package-lock.json",
+        &NPM_LOCK
+            .replace("lodash", "is-number")
+            .replace("VERSION", "7.0.0"),
+    );
+    repo.write("yarn.lock", "# yarn lockfile v1\n\nis-number@7.0.0:\n  version \"7.0.0\"\n  resolved \"https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz\"\n");
+    let changes = repo.scan(cache, versions, async |_| {}).await.unwrap();
+    let partial = assert_partial_scan(&repo, &baseline, changes, "could not be verified");
+    let run = partial.latest_scan.unwrap().id;
+    let connection = rusqlite::Connection::open(&repo.database).unwrap();
+    let carried: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM vulnerabilities WHERE scan_run_id=?1 AND observed_in_scan=0",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(carried as usize, open_fingerprints(&baseline).len());
+
+    let mut manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    manifest["packageManager"] = serde_json::json!("npm@10.9.8");
+    let changes = {
+        repo.write("package.json", &manifest.to_string());
+        repo.scan(cache, versions, async |_| {}).await.unwrap()
+    };
+    assert_eq!(i64::from(changes.resolved_findings), carried);
+
+    manifest["version"] = serde_json::json!("1.0.0");
+    manifest["bin"] = serde_json::json!({"fixture":"run.js"});
+    manifest["files"] = serde_json::json!(["run.js"]);
+    repo.write("package.json", &manifest.to_string());
+    repo.write(".gitignore", "dist/\n");
+    repo.write("run.js", "const valid = true;\n");
+    manifest.as_object_mut().unwrap().remove("packageManager");
+    repo.write("dist/package/package.json", &manifest.to_string());
+    repo.write("dist/package/run.js", "const valid = true;\n");
+    repo.scan(cache, versions, async |_| {}).await.unwrap();
+    let before = repo.detail();
+    assert_eq!(
+        before
+            .latest_scan
+            .as_ref()
+            .unwrap()
+            .project_coverage_complete,
+        Some(true)
+    );
+    let error = repo
+        .scan(cache, versions, async |_| {
+            repo.write("dist/package/run.js", "const valid = false;\n");
+        })
+        .await
+        .unwrap_err();
+    assert_preserved(&repo, &before, error, "changed during the scan");
 }
 
 async fn check_missing_npm_optional_pin(root: &Path, cache: &Path, versions: &ScannerVersions) {
@@ -1129,10 +1217,15 @@ let package = Package(name: "Example", dependencies: [.package(url: "https://git
         "targets": [{"project":"build.gradle.kts", "ecosystem":"Gradle", "target":"runtimeClasspath",
             "roots":["component"], "packages":[{"id":"component","purl":"pkg:maven/test.fixture/component@1.0.0","dependencies":[]}]}]
     }).to_string()).unwrap();
-    let scan =
-        scanner::scan_repository_with_build_graph(&gradle.path, Some(cache), Some(graph), |_| {})
-            .await
-            .unwrap();
+    let scan = scanner::scan_repository_with_build_graph(
+        &gradle.path,
+        RepoSourceType::Local,
+        Some(cache),
+        Some(graph),
+        |_| {},
+    )
+    .await
+    .unwrap();
     assert!(scan
         .packages
         .iter()
@@ -1155,26 +1248,34 @@ let package = Package(name: "Example", dependencies: [.package(url: "https://git
 async fn check_imported_finding_provenance(root: &Path, cache: &Path, versions: &ScannerVersions) {
     use crate::core::hashing::sha256_hex;
     let repo = TestRepo::new(root, "imported-runtime");
-    let manifest = r#"{"name":"example","version":"1.0.0","scripts":{"build":"node build.mjs"}}"#;
-    let config = r#"{"packaged":"lodash@4.17.20"}"#;
-    repo.write("package.json", manifest);
-    repo.write("build-config.json", config);
-    let graph = |purl: &str| {
-        scanner::build_graph::BuildGraph::parse(&serde_json::json!({
-        "version":1, "revision":"a".repeat(40), "inputs":{
-            "package.json":sha256_hex(manifest.as_bytes()),"build-config.json":sha256_hex(config.as_bytes())},
-        "targets":[{"project":"package.json","ecosystem":"JavaScript","target":"Runtime",
-            "roots":["package"],"packages":[{"id":"package","purl":purl,"dependencies":[]}]}]
-    }).to_string()).unwrap()
-    };
+    let yarn = ("yarn@1.22.22", "yarn.lock", "# yarn lockfile v1\n");
+    let npm = (
+        "npm@10.9.8",
+        "package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"example","version":"1.0.0"}}}"#,
+    );
     let db = Database::new(repo.database.clone()).unwrap();
-    let scan_import = async |purl: &str| {
+    let scan_import = async |(manager, lock_name, lock): (&str, &str, &str), purl: &str| {
+        let manifest = serde_json::json!({"name":"example","version":"1.0.0","packageManager":manager,"scripts":{"build":"node build.mjs"}}).to_string();
+        let config = serde_json::json!({"packaged":purl}).to_string();
+        repo.write("package.json", &manifest);
+        repo.write("build-config.json", &config);
+        repo.write(lock_name, lock);
+        let graph = scanner::build_graph::BuildGraph::parse(&serde_json::json!({
+            "version":1, "revision":"a".repeat(40), "inputs":{
+                "package.json":sha256_hex(manifest.as_bytes()),
+                "build-config.json":sha256_hex(config.as_bytes()),
+                (lock_name):sha256_hex(lock.as_bytes())},
+            "targets":[{"project":"package.json","ecosystem":"JavaScript","target":"Runtime",
+                "roots":["package"],"packages":[{"id":"package","purl":purl,"dependencies":[]}]}]
+        }).to_string()).unwrap();
         let prepared = prepare_local_scan_root(repo.path.clone()).await.unwrap();
         let run = db.insert_scan_start(repo.repo.id, versions).unwrap();
         let output = scanner::scan_repository_with_build_graph(
             &repo.path,
+            RepoSourceType::Local,
             Some(cache),
-            Some(graph(purl)),
+            Some(graph),
             |_| {},
         )
         .await
@@ -1184,7 +1285,7 @@ async fn check_imported_finding_provenance(root: &Path, cache: &Path, versions: 
             .unwrap()
             .0
     };
-    let baseline = scan_import("pkg:npm/lodash@4.17.20").await;
+    let baseline = scan_import(yarn, "pkg:npm/lodash@4.17.20").await;
     assert!(baseline.new_findings >= 4);
     for _ in 0..2 {
         let static_scan = repo.scan(cache, versions, async |_| {}).await.unwrap();
@@ -1195,7 +1296,17 @@ async fn check_imported_finding_provenance(root: &Path, cache: &Path, versions: 
         );
     }
     assert_eq!(
-        scan_import("pkg:npm/is-number@7.0.0")
+        scan_import(npm, "pkg:npm/is-number@7.0.0")
+            .await
+            .resolved_findings,
+        0
+    );
+    assert_eq!(
+        open_fingerprints(&repo.detail()).len(),
+        baseline.new_findings as usize
+    );
+    assert_eq!(
+        scan_import(yarn, "pkg:npm/is-number@7.0.0")
             .await
             .resolved_findings,
         baseline.new_findings
@@ -1210,10 +1321,15 @@ async fn check_imported_finding_provenance(root: &Path, cache: &Path, versions: 
         "targets":[{"project":"App.csproj","ecosystem":"NuGet","target":"net8.0",
             "roots":["json"],"packages":[{"id":"json","purl":"pkg:nuget/Newtonsoft.Json@12.0.3","dependencies":[]}]}]
     }).to_string()).unwrap();
-    let output =
-        scanner::scan_repository_with_build_graph(&repo.path, Some(cache), Some(graph), |_| {})
-            .await
-            .unwrap();
+    let output = scanner::scan_repository_with_build_graph(
+        &repo.path,
+        RepoSourceType::Local,
+        Some(cache),
+        Some(graph),
+        |_| {},
+    )
+    .await
+    .unwrap();
     let evidence = output.evidence.unwrap();
     assert!(evidence.default_scope && evidence.coverage_warnings.is_empty());
     assert!(evidence.project_coverage.unwrap().is_complete());
@@ -1245,7 +1361,7 @@ async fn check_shrinkwrap_inventory(root: &Path, cache: &Path) {
         if shadowed {
             repo.write("package-lock.json", &NPM_LOCK.replace("VERSION", "4.17.20"));
         }
-        let output = scanner::scan_repository(&repo.path, Some(cache))
+        let output = scanner::scan_repository(&repo.path, RepoSourceType::Local, Some(cache))
             .await
             .unwrap();
         assert!(output.evidence.unwrap().default_scope);
@@ -1272,7 +1388,7 @@ async fn check_shrinkwrap_inventory(root: &Path, cache: &Path) {
         &NPM_LOCK.replace("VERSION", "4.17.20"),
     );
     repo.write("npm-shrinkwrap.json", "{");
-    let output = scanner::scan_repository(&repo.path, Some(cache))
+    let output = scanner::scan_repository(&repo.path, RepoSourceType::Local, Some(cache))
         .await
         .unwrap();
     assert!(!output.evidence.unwrap().default_scope);

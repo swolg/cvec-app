@@ -103,7 +103,7 @@ export function RepositoryCoverage({
           </div>
         ) : coverageComplete ? (
           <p className="px-4 py-4 text-sm text-ink-subtle">
-            The latest scan recorded complete dependency evidence.
+            The latest scan verified the dependency scopes listed below.
           </p>
         ) : null}
         {graphImport}

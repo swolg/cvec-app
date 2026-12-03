@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+use deno_semver::npm::parse_npm_version;
 use packageurl::PackageUrl;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::coverage::{CoverageAudit, TargetEvidence};
-use super::inputs::ScanInputs;
-use crate::core::models::{CoveredPackage, SourceSnapshot};
+use super::inputs::{CatalogedVersions, ScanInputs};
+use super::javascript::Projects;
+use crate::core::models::{CoveredPackage, DependencyCoverageStatus, SourceSnapshot};
 use crate::Error;
 
 const MAX_BUILD_GRAPH_BYTES: u64 = 8 * 1024 * 1024;
@@ -144,6 +146,8 @@ impl BuildGraph {
     pub(super) fn apply(
         &self,
         inputs: &ScanInputs,
+        javascript: &Projects,
+        catalog: &CatalogedVersions,
         audit: &mut CoverageAudit,
         nuget: &mut super::nuget_coverage::NugetResolution,
     ) -> Result<Vec<Value>, Error> {
@@ -160,11 +164,23 @@ impl BuildGraph {
             .inputs
             .iter()
             .any(|(path, digest)| !inputs.matches_sha256(path, digest))
-            || projects.any(|(project, ecosystem)| !audit.has_project(project, ecosystem))
+            || projects
+                .clone()
+                .any(|(project, ecosystem)| !audit.has_project(project, ecosystem))
         {
             return Err(Error::App(
                 "The imported build graph does not match the scanned project files.".into(),
             ));
+        }
+        if projects.any(|(project, ecosystem)| {
+            ecosystem == "JavaScript"
+                && javascript
+                    .import_inputs(inputs, project)
+                    .is_none_or(|required| {
+                        required.iter().any(|path| !self.inputs.contains_key(path))
+                    })
+        }) {
+            return Err(Error::App("The imported JavaScript build graph is missing required project, lockfile, or package manager input evidence.".into()));
         }
         let mut artifacts = BTreeMap::new();
         let mut verified_targets = Vec::new();
@@ -172,13 +188,65 @@ impl BuildGraph {
         let mut nuget_targets =
             BTreeMap::<String, BTreeMap<String, BTreeSet<CoveredPackage>>>::new();
         for target in &self.targets {
+            if audit.requires_platform(&target.project, &target.ecosystem, &target.target) {
+                return Err(Error::App(format!(
+                    "The imported build graph for {} must identify the platform for its {} target.",
+                    target.project.display(),
+                    target.target
+                )));
+            }
             let mut packages = BTreeSet::new();
             let mut nuget_packages = BTreeSet::new();
+            let mut required_roots = if target.ecosystem == "JavaScript" {
+                Projects::import_roots(inputs, &target.project, &target.target)
+                    .ok_or_else(invalid_graph)?
+            } else {
+                BTreeMap::new()
+            };
+            let lock = javascript
+                .resolution(&target.project)
+                .map(|r| r.lock.as_path());
+            let roots: BTreeSet<_> = target.roots.iter().map(String::as_str).collect();
             for package in &target.packages {
                 let purl: PackageUrl<'static> =
                     package.purl.parse().map_err(|_| invalid_graph())?;
+                if target.ecosystem == "JavaScript" && purl.ty() != "npm" {
+                    return Err(invalid_graph());
+                }
                 let name = package_name(&purl);
                 let version = purl.version().ok_or_else(invalid_graph)?;
+                if let Some(requirements) = required_roots
+                    .get_mut(&name)
+                    .filter(|_| roots.contains(package.id.as_str()))
+                {
+                    let cataloged = lock.is_none_or(|path| {
+                        path.ends_with("bun.lockb") || catalog.covers(path, &name, version)
+                    });
+                    if let Some(pinned) = parse_npm_version(version).ok().filter(|_| cataloged) {
+                        requirements.retain(|req| {
+                            req.range().is_some_and(|range| !range.satisfies(&pinned))
+                        });
+                        // A verified graph for this scope can establish a package manager override.
+                        if !requirements.is_empty()
+                            && audit
+                                .project_targets(&target.project, "JavaScript")
+                                .any(|row| {
+                                    row.target == target.target
+                                        && row.status == DependencyCoverageStatus::Verified
+                                        && row.source_path.as_deref().map(Path::new) == lock
+                                        && row
+                                            .packages
+                                            .iter()
+                                            .any(|pin| pin.name == name && pin.version == version)
+                                })
+                        {
+                            requirements.clear();
+                        }
+                    }
+                    if requirements.is_empty() {
+                        required_roots.remove(&name);
+                    }
+                }
                 let kind = artifact_kind(purl.ty()).ok_or_else(invalid_graph)?;
                 let id = crate::core::hashing::sha256_hex(
                     format!("cvec-build-graph\0{}\0{}", target.project.display(), purl).as_bytes(),
@@ -198,6 +266,9 @@ impl BuildGraph {
                     "foundBy": "cvec-build-graph",
                     "locations": [{"path": location, "accessPath": location, "annotations": {"evidence": "primary"}}]
                 }));
+            }
+            if let Some((name, _)) = required_roots.first_key_value() {
+                return Err(Error::App(format!("The imported JavaScript build graph for {} ({}) does not include a matching version of its declared {name} dependency at the root.", target.project.display(), target.target)));
             }
             if target.ecosystem == "NuGet" {
                 nuget_targets
