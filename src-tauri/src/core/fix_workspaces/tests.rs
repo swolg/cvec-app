@@ -2761,7 +2761,7 @@ fn stopping_new_providers_revokes_old_access_and_allows_retry() {
                 },
             )
             .unwrap();
-        // The fake provider signals once all setup tool requests have returned.
+        // The fake provider signals once it has received the turn.
         let deadline = Instant::now() + Duration::from_secs(15);
         while !marker.is_file() {
             assert!(
