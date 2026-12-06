@@ -147,7 +147,16 @@ describe("ChatComposer", () => {
     const { props, view } = renderComposer();
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Context window 25 percent used" }));
-    expect(screen.getByRole("progressbar", { name: "2,500 of 10,000 estimated context tokens used" })).toHaveAttribute("aria-valuenow", "2500");
+    const numberFormat = new Intl.NumberFormat();
+    const used = numberFormat.format(2_500);
+    const maximum = numberFormat.format(10_000);
+    const progress = screen.getByRole("progressbar", {
+      name: `${used} of ${maximum} estimated context tokens used`,
+    });
+    expect(progress).toHaveAttribute("aria-valuemin", "0");
+    expect(progress).toHaveAttribute("aria-valuemax", "10000");
+    expect(progress).toHaveAttribute("aria-valuenow", "2500");
+    expect(screen.getByText(`${used} / ${maximum} tokens · 25.0%`)).toBeInTheDocument();
     expect(screen.getByText("Current context estimate")).toBeInTheDocument();
     expect(screen.getByText(/lifetime thread usage is not treated as active context/i)).toBeInTheDocument();
     expect(screen.getByText("Provider usage")).toBeInTheDocument();

@@ -29,15 +29,16 @@ def mcp(server, method, params=None, auth=None, origin=False):
     except urllib.error.HTTPError as error: return {'httpStatus':error.code}
 
 def fix(server, prompt):
+    if '[[WAIT]]' in prompt.split('<untrusted_scan_evidence>')[0]:
+        # Stop once the provider has received the turn. The retry exercises the tool checks.
+        block_stage('active-fix')
+        time.sleep(120)
     assert mcp(server,'tools/list',auth='Bearer wrong')['httpStatus']==403
     assert mcp(server,'tools/list',origin=True)['httpStatus']==403
     tools=mcp(server,'tools/list')['result']['tools']
     assert len(tools)==7
     assert mcp(server,'tools/call',{'name':'shell','arguments':{'command':'git push'}})['result']['isError']
     assert mcp(server,'tools/call',{'name':'cvec_workspace_write_file','arguments':{'path':'../outside.txt','content':'bad'}})['result']['isError']
-    if '[[WAIT]]' in prompt.split('<untrusted_scan_evidence>')[0]:
-        block_stage('active-fix')
-        time.sleep(120)
     result=mcp(server,'tools/call',{'name':'cvec_workspace_write_file','arguments':{'path':'app.ts','content':'export const fixed = true;\n'}})
     assert result['result']['isError'] is False, result
     return 'Applied the focused worktree change using the selected provider.'

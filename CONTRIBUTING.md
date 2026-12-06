@@ -4,7 +4,7 @@ Thanks for helping improve CVEC!
 
 ## Setup
 
-Follow the [macOS build instructions](README.md#build-and-run-on-macos) to install Node, Xcode Command Line Tools, Rust, `syft`, `grype`, and project dependencies (`npm ci`).
+Follow the [macOS build instructions](README.md#build-and-run-on-macos) to install Node, Xcode Command Line Tools, Rustup, `syft`, `grype`, and project dependencies (`npm ci`).
 
 Set up the local macOS development signing identity once before launching the app:
 
@@ -18,9 +18,11 @@ See [Local development and Keychain](docs/local-development-keychain.md) for Key
 
 ## Checks
 
-Before opening a pull request, run the frontend and Rust checks:
+Before opening a pull request, run the frontend and Rust checks from the repository root so Rustup selects the project toolchain.
 
 ```sh
+rustc --version
+rustup show active-toolchain
 npm run check
 npm audit --omit=dev
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
@@ -28,6 +30,15 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked
 cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 cargo install cargo-audit --version 0.22.2 --locked
 ./scripts/cargo-audit.sh --deny warnings
+```
+
+The opt-in Fix Workspace sandbox test runs on macOS and requires Node and npm on your `PATH`.
+
+```sh
+rust_bin="$(rustc --print sysroot)/bin"
+PATH="$rust_bin:$PATH" cargo test --manifest-path src-tauri/Cargo.toml --locked --lib \
+  core::fix_workspaces::tests::macos_sandbox_allows_worktree_and_denies_source_git_credentials_and_network \
+  -- --ignored --exact
 ```
 
 ## Project guidelines

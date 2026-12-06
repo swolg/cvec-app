@@ -1,5 +1,9 @@
 import type { ScanAllSummary, Severity } from "./types";
 
+export function formatNumber(value: number): string {
+  return value.toLocaleString();
+}
+
 export function severityLabel(severity: Severity): string {
   return severity[0] + severity.slice(1).toLowerCase();
 }

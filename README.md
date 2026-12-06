@@ -20,12 +20,15 @@ CVEC is a local-first macOS desktop app for scanning and reviewing dependency vu
 
 - macOS 12+ with Xcode Command Line Tools (`xcode-select --install`)
 - [Homebrew](https://docs.brew.sh/Installation)
-- Node (`22.23.5+`, `24.22.3+`, or `26.13.1+`), Rust, `syft`, and `grype`:
+- Node (`22.23.5+`, `24.22.3+`, or `26.13.1+`), `syft`, and `grype` via Homebrew
+- [Rustup](https://rustup.rs) for the Rust version and components in [`rust-toolchain.toml`](rust-toolchain.toml)
 
 ```sh
-brew install node@22 rust syft grype
+brew install node@22 syft grype
 export PATH="$(brew --prefix node@22)/bin:$PATH"
 ```
+
+After installing Rustup, make sure `$HOME/.cargo/bin` precedes any standalone Rust installation on your `PATH`. From the repository root, `rustc --version` installs the project toolchain if needed and `rustup show active-toolchain` confirms its selection.
 
 ### Quickstart
 
