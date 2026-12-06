@@ -4,8 +4,9 @@ import openAiOnDark from "@/assets/provider-logos/openai-on-dark.svg?no-inline";
 import openAiOnLight from "@/assets/provider-logos/openai-on-light.svg?no-inline";
 import openCodeOnDark from "@/assets/provider-logos/opencode-on-dark.svg?no-inline";
 import openCodeOnLight from "@/assets/provider-logos/opencode-on-light.svg?no-inline";
-import { countPerformanceRender } from "@/lib/performanceCounters";
 import { CHAT_DRAFT_MAX_LENGTH, limitDraftText } from "@/lib/chatDraftText";
+import { formatNumber } from "@/lib/format";
+import { countPerformanceRender } from "@/lib/performanceCounters";
 
 import { AppIcon } from "@/components/ui/app-icon";
 import { Button, IconButton } from "@/components/ui/button";
@@ -360,6 +361,8 @@ export function ContextWindowMeter({ usage, providerUsage, current = true, attri
     return <ProviderUsage usage={providerUsage} />;
   }
   const percent = Math.min(100, Math.max(0, (used / maximum) * 100));
+  const formattedUsed = formatNumber(used);
+  const formattedMaximum = formatNumber(maximum);
   return (
     <Popover>
       <PopoverTrigger render={<Button aria-label={current ? `Context window ${percent.toFixed(0)} percent used` : "Previous context reading"} className="h-8 gap-1.5 px-2 text-xs" variant="ghost" />}>
@@ -369,8 +372,17 @@ export function ContextWindowMeter({ usage, providerUsage, current = true, attri
         <PopoverTitle className="text-sm font-semibold text-ink">{current ? "Current context estimate" : "Last recorded context"}</PopoverTitle>
         {attribution ? <p className="mt-1 break-words text-xs text-ink-subtle">{attribution}</p> : null}
         {!current ? <p className="mt-2 text-xs text-ink-subtle">This reading is from an earlier turn. No current context measurement is available for the selected model.</p> : null}
-        <div aria-label={`${used.toLocaleString()} of ${maximum.toLocaleString()} estimated context tokens used`} aria-valuemax={maximum} aria-valuemin={0} aria-valuenow={Math.min(used, maximum)} className="mt-3 h-2 overflow-hidden rounded-full bg-surface-3" role="progressbar"><div className="h-full rounded-full bg-primary" style={{ width: `${percent}%` }} /></div>
-        <p className="mt-2 text-xs text-ink-subtle">{used.toLocaleString()} / {maximum.toLocaleString()} tokens · {percent.toFixed(1)}%</p>
+        <div
+          aria-label={`${formattedUsed} of ${formattedMaximum} estimated context tokens used`}
+          aria-valuemax={maximum}
+          aria-valuemin={0}
+          aria-valuenow={Math.min(used, maximum)}
+          className="mt-3 h-2 overflow-hidden rounded-full bg-surface-3"
+          role="progressbar"
+        >
+          <div className="h-full rounded-full bg-primary" style={{ width: `${percent}%` }} />
+        </div>
+        <p className="mt-2 text-xs text-ink-subtle">{formattedUsed} / {formattedMaximum} tokens · {percent.toFixed(1)}%</p>
         <p className="mt-1 text-xs text-ink-subtle">Estimated from the latest provider turn; lifetime thread usage is not treated as active context.</p>
         {providerUsage?.supported ? <div className="mt-3 border-t border-hairline pt-3"><ProviderUsageDetails usage={providerUsage} /></div> : null}
       </PopoverContent>
