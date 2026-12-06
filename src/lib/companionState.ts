@@ -127,6 +127,18 @@ const contextReviewError: CompanionErrorInfo = { code: "context_review_required"
 const DELTA_FRAME_MS = 50;
 const MAX_DELTA_ROUTES = 32;
 
+type HistoryRead = { navigation: boolean; rejectedEchoId?: string };
+type LiveHistory = { items: CompanionTimelineItem[]; older: string | null };
+type HistoryEcho = {
+  item: CompanionTimelineItem;
+  after: string | null | undefined;
+  connectionId: string;
+  turnId: string | null;
+  providerItemId?: string;
+};
+type ItemEvent = Pick<CompanionEventEnvelope, "sequence" | "providerSegmentId" | "connectionId" | "providerThreadId" | "cacheEpoch">;
+type HistoryCoverage = { itemIds: Set<string>; watermarks: Record<string, number> };
+
 function connectionReadyForChat(snapshot: ProviderConnectionSnapshot | null | undefined): boolean {
   return Boolean(snapshot?.connection.enabled && !CHAT_BLOCKING_CONNECTION_HEALTH.has(snapshot.health));
 }
@@ -154,13 +166,13 @@ export class CompanionStore {
   private readonly contextPreviewSequence = new Map<number, number>();
   private readonly repositorySelectionSequence = new Map<number, number>();
 
-  private readonly liveHistory=new Map<string,CompanionTimelineItem[]>();
+  private readonly liveHistory = new Map<number, LiveHistory>();
   private readonly historyAccess=new Map<string,{repositoryId:number;threadId:number;bytes:number}>();
   private readonly historyMetadata = new Map<string, { fields: readonly unknown[]; bytes: number }>();
-  private readonly historyWatermarks=new Map<string,number>();
-  private readonly historyNamespaces=new Set<number>();
-  private readonly historyRequests=new Map<number,number>();
-  private historyRequestSequence = 0;
+  private readonly historyCoverage = new Map<number, HistoryCoverage>();
+  private readonly historyRequests = new Map<number, HistoryRead>();
+  private readonly historyEchoes = new Map<number, HistoryEcho>();
+  private readonly itemEvents = new WeakMap<CompanionTimelineItem, ItemEvent>();
   readonly drafts: ChatDraftStore;
   constructor(private readonly client: CompanionClient = companionClient) {
     this.drafts = new ChatDraftStore(client);
@@ -192,6 +204,8 @@ export class CompanionStore {
     this.flushDelta();
     this.deltaFlushTimes.clear();
     this.historyRequests.clear();
+    this.queuedEvents.clear();
+    this.resuming.clear();
     this.unlisten?.();
     this.unlisten = null;
     this.invalidateProviderReads();
@@ -523,33 +537,40 @@ export class CompanionStore {
     }
   }
 
-  async loadEarlierHistory(repositoryId:number,threadId:number):Promise<void>{
-    const page=this.repository(repositoryId).historyPages?.[threadId];
-    if(!page?.older || !this.client.historyPage)return;
-    const request=++this.historyRequestSequence;this.historyRequests.set(threadId,request);
+  async loadEarlierHistory(repositoryId: number, threadId: number): Promise<void> {
+    const cursor = this.repository(repositoryId).historyPages?.[threadId]?.older;
+    if (cursor && this.client.historyPage) await this.loadHistory(repositoryId, threadId, true, cursor);
+  }
+
+  async loadLatestHistory(repositoryId: number, threadId: number): Promise<void> {
+    await this.loadHistory(repositoryId, threadId, true);
+  }
+
+  private async loadHistory(repositoryId: number, threadId: number, navigation: boolean, before: string | null = null): Promise<void> {
+    if (!navigation && (this.liveHistory.has(threadId) || this.historyRequests.get(threadId)?.navigation)) return;
+    const request: HistoryRead = { navigation };
+    const previousThread = this.repository(repositoryId).threads.find((thread) => thread.id === threadId);
+    this.historyRequests.set(threadId, request);
     try {
-      const snapshot=await this.client.historyPage(repositoryId,threadId,page.older);
-      if(this.historyRequests.get(threadId)!==request)return;
-      this.applyCachedSnapshot(snapshot,"earlier",page.older);
+      if (!before) countPerformanceRender("cachedHistoryReads");
+      const snapshot = before
+        ? await this.client.historyPage!(repositoryId, threadId, before)
+        : await this.client.cachedThread(repositoryId, threadId);
+      if (this.historyRequests.get(threadId) === request) {
+        this.applyCachedSnapshot(snapshot, before, previousThread, request.rejectedEchoId);
+      }
+    } catch (cause) {
+      if (this.historyRequests.get(threadId) === request) throw cause;
     } finally {
-      if(this.historyRequests.get(threadId)===request)this.historyRequests.delete(threadId);
+      if (this.historyRequests.get(threadId) === request) this.historyRequests.delete(threadId);
     }
   }
-  async loadLatestHistory(repositoryId:number,threadId:number):Promise<void>{
-    const request=++this.historyRequestSequence;this.historyRequests.set(threadId,request);
-    try {
-      const snapshot=await this.readCachedHistory(repositoryId,threadId);
-      if(this.historyRequests.get(threadId)!==request)return;
-      this.applyCachedSnapshot(snapshot,"latest",null);
-    } finally {
-      if(this.historyRequests.get(threadId)===request)this.historyRequests.delete(threadId);
-    }
-  }
-  private historyItemId(repositoryId:number,threadId:number,id:string,event?:CompanionEventEnvelope):string{
-    if(!this.historyNamespaces.has(threadId)||id.startsWith("local:")||id.startsWith("segment:"))return id;
-    const segments=this.repository(repositoryId).segmentsByThread[threadId]??[];
-    const segment=event?.providerSegmentId ?? [...segments].reverse().find((segment)=>(!event?.connectionId||segment.connectionId===event.connectionId)&&(!event?.providerThreadId||segment.providerThreadId===event.providerThreadId))?.id;
-    return segment?`segment:${segment}:${id}`:id;
+
+  private historyItemId(repositoryId: number, threadId: number, id: string, route: Partial<ItemEvent>): string {
+    if (id.startsWith("local:") || id.startsWith("segment:")) return id;
+    const segment = route.providerSegmentId ?? (this.historyCoverage.has(threadId)
+      ? matchingHistorySegment(this.repository(repositoryId).segmentsByThread[threadId] ?? [], route)?.id : undefined);
+    return segment ? `segment:${segment}:${id}` : id;
   }
 
   async activateConversation(repositoryId: number, threadId: number): Promise<void> {
@@ -889,37 +910,35 @@ export class CompanionStore {
     } catch {
       // A provider snapshot can still recover and populate a missing legacy cache.
     }
-    if (this.repository(repositoryId).activeThreadId === threadId) this.updateRepository(repositoryId, { loading: true });
     try {
+      if (!this.resuming.has(threadId)) return;
+      if (this.repository(repositoryId).activeThreadId === threadId) this.updateRepository(repositoryId, { loading: true });
+      const previousThread = this.repository(repositoryId).threads.find((thread) => thread.id === threadId);
       const snapshot = await this.client.resumeThread(repositoryId, threadId);
+      if (!this.resuming.has(threadId)) return;
       // The durable page owns presentation IDs, citations and ordering. Do not
       // publish the transport snapshot only to replace it with that page again.
       let reconciled = false;
-      if (this.repository(repositoryId).activeThreadId === threadId && this.historyNamespaces.has(threadId) && !this.readingEarlierHistory(repositoryId, threadId)) {
-        const request = ++this.historyRequestSequence;
-        this.historyRequests.set(threadId, request);
+      if (this.repository(repositoryId).activeThreadId === threadId && this.historyCoverage.has(threadId)) {
         try {
-          const cached = await this.readCachedHistory(repositoryId, threadId);
-          if (this.historyRequests.get(threadId) !== request) reconciled = true;
-          else if (!this.readingEarlierHistory(repositoryId, threadId)) {
-            this.applyCachedSnapshot(cached);
-            reconciled = true;
-          }
+          await this.loadHistory(repositoryId, threadId, false);
+          reconciled = true;
         } catch { /* A missing cache can still recover from the provider snapshot. */ }
-        finally { if (this.historyRequests.get(threadId) === request) this.historyRequests.delete(threadId); }
       }
-      if (!reconciled) this.applySnapshot(snapshot);
+      if (!this.resuming.has(threadId)) return;
+      if (!reconciled) this.applySnapshot(snapshot, previousThread);
       else {
         const current = this.repository(repositoryId);
-        this.updateRepository(repositoryId, threadUsageUpdate(current, snapshot.thread, snapshot.usage));
+        const thread = current.threads.find((entry) => entry.id === threadId);
+        if (thread && sameProviderRoute(thread, snapshot.thread)) {
+          this.updateRepository(repositoryId, threadUsageUpdate(current, snapshot.thread, snapshot.usage));
+        }
       }
-      for (const event of this.queuedEvents.get(threadId) ?? []) this.applyRoutedEvent(event);
-      this.queuedEvents.delete(threadId);
       if (this.repository(repositoryId).activeThreadId === threadId) {
         this.updateRepository(repositoryId, { loading: false, loaded: true, historyUnavailable: false });
       }
     } catch {
-      if (this.repository(repositoryId).activeThreadId === threadId) {
+      if (this.resuming.has(threadId) && this.repository(repositoryId).activeThreadId === threadId) {
         this.updateRepository(repositoryId, {
           loading: false,
           loaded: true,
@@ -929,6 +948,9 @@ export class CompanionStore {
       }
     } finally {
       this.resuming.delete(threadId);
+      const queued = this.queuedEvents.get(threadId) ?? [];
+      this.queuedEvents.delete(threadId);
+      for (const event of queued) this.applyRoutedEvent(event);
     }
   }
 
@@ -949,7 +971,7 @@ export class CompanionStore {
 
   async send(repositoryId: number, reviewed?: CompanionSendPreview): Promise<"review-required" | void> {
     if (this.sending.has(repositoryId)) return;
-    let repository = this.repository(repositoryId);
+    const repository = this.repository(repositoryId);
     const prompt = repository.draft.trim();
     if (!prompt || repository.pending || repository.selectionLoading) return;
     if (!reviewed && repository.error?.code === contextReviewError.code) return "review-required";
@@ -990,27 +1012,20 @@ export class CompanionStore {
         modelId: effectiveModel,
         createdAt: new Date().toISOString(),
       };
-      repository = this.repository(repositoryId);
-      this.updateRepository(repositoryId, {
+      const preparing: Partial<RepositoryCompanionState> = {
         draft: "",
         pending: { clientTurnId, threadId, userItem, connectionId: selection.connectionId, phase: "preparing", startedAt: Date.now(), turnId: null, prompt },
-        itemsByThread: threadId ? {
-          ...repository.itemsByThread,
-          [threadId]: [...(repository.itemsByThread[threadId] ?? []), userItem],
-        } : repository.itemsByThread,
         error: null,
-      });
+      };
+      if (threadId) this.beginHistoryEcho(repositoryId, threadId, userItem, selection.connectionId, preparing);
+      else this.updateRepository(repositoryId, preparing);
       try {
         if (!threadId) {
           threadId = (await this.createThread(repositoryId, prompt)).id;
           const created = this.repository(repositoryId);
-          this.updateRepository(repositoryId, {
+          this.beginHistoryEcho(repositoryId, threadId, userItem, selection.connectionId, {
             pending: created.pending ? { ...created.pending, threadId } : null,
-            itemsByThread: {
-              ...created.itemsByThread,
-              [threadId]: [...(created.itemsByThread[threadId] ?? []), userItem],
-            },
-          });
+          }, true);
         }
         const context = reviewed?.context ?? await this.client.previewContext({ repositoryId, query: prompt, attachments });
         this.updateRepository(repositoryId, { context, contextChanged: false });
@@ -1031,12 +1046,14 @@ export class CompanionStore {
         // Keep the prepared prompt recoverable until the provider accepts it.
         // A follow-up edit already belongs to the user and must be retained.
         if (!this.repository(repositoryId).draft) this.persistAnalysisDraft(repositoryId, "");
+        const echo = this.historyEchoes.get(threadId);
+        if (echo?.item.id === userItem.id) echo.turnId = started.turnId;
         const current = this.repository(repositoryId).pending;
         if (current?.clientTurnId === clientTurnId) {
           this.updateRepository(repositoryId, { pending: { ...current, turnId: started.turnId, phase: current.phase === "starting" ? "waiting" : current.phase } });
         }
         try {
-          this.applyCachedSnapshot(await this.readCachedHistory(repositoryId, threadId));
+          await this.loadHistory(repositoryId, threadId, false);
         } catch {
           // The accepted turn is still authoritative when the local cache cannot be re-read.
         }
@@ -1052,18 +1069,16 @@ export class CompanionStore {
         const failed = this.repository(repositoryId);
         const missingHistory = isMissingProviderHistory(cause);
         const reviewRequired = (cause instanceof Error ? cause.message : String(cause)) === CONTEXT_REVIEW_REQUIRED;
-        this.updateRepository(repositoryId, {
+        const rollback: Partial<RepositoryCompanionState> = {
           draft: failed.draft || prompt,
           pending: null,
           historyUnavailable: missingHistory || failed.historyUnavailable,
-          itemsByThread: threadId ? {
-            ...failed.itemsByThread,
-            [threadId]: (failed.itemsByThread[threadId] ?? []).filter((item) => item.id !== userItem.id),
-          } : failed.itemsByThread,
           error: reviewRequired ? contextReviewError : missingHistory
             ? { code: "history_unavailable", message: "Provider history is unavailable. Send again to continue this local conversation in a new provider segment.", retryable: true }
             : localError("turn_start_failed", cause, true),
-        });
+        };
+        if (threadId) this.rejectHistoryEcho(repositoryId, threadId, userItem.id, rollback);
+        else this.updateRepository(repositoryId, rollback);
         if (reviewRequired) return "review-required";
       }
     } finally {
@@ -1167,10 +1182,10 @@ export class CompanionStore {
   }
 
   private applyRoutedEvent(event: CompanionEventEnvelope): void {
-    const watermarkKey=`${event.threadId}:${event.providerSegmentId??0}:${event.connectionId??""}:${event.cacheEpoch??""}`;
-    if(["item_started","item_delta","item_completed","activity"].includes(event.kind)&&event.sequence<=(this.historyWatermarks.get(watermarkKey)??-1))return;
     const delta=event.kind==="item_delta"?parseDelta(event.payload):null;
     if(delta && this.eventRouteIsCurrent(event)) {
+      const id = this.historyItemId(event.repositoryId!, event.threadId!, delta.itemId, event);
+      if (this.cachedEventCoversItem(event.threadId!, id, event)) return;
       const route=JSON.stringify([event.repositoryId,event.threadId,event.providerSegmentId,event.connectionId,event.providerThreadId,event.turnId,event.cacheEpoch,delta.itemId]);
       const buffered=this.deltaBuffers.get(route);
       if(buffered){
@@ -1179,8 +1194,7 @@ export class CompanionStore {
         if(text.length+delta.text.length>=64_000)this.flushDeltaRoute(route);
         return;
       }
-      const id=this.historyItemId(event.repositoryId!,event.threadId!,delta.itemId,event);
-      const existing=this.repository(event.repositoryId!).itemsByThread[event.threadId!]?.find((item)=>item.id===id);
+      const existing = this.currentTimeline(event.repositoryId!, event.threadId!).find((item) => item.id === id);
       // Bound bursts relative to the last update. Durable backend batches are
       // already paced at 50 ms: do not add another whole frame to each batch.
       const delay = this.deltaDelay(route);
@@ -1238,8 +1252,10 @@ export class CompanionStore {
           for (const repository of Object.values(this.snapshot.repositories)) {
             const pending = repository.pending;
             if (!pending || pending.phase === "preparing" || pending.connectionId !== (event.connectionId ?? "codex_default")) continue;
-            if (pending.threadId) this.setThreadItems(repository.repositoryId, pending.threadId,
-              (this.liveHistory.get(`${repository.repositoryId}:${pending.threadId}`) ?? repository.itemsByThread[pending.threadId] ?? []).map((item) => item.status === "streaming" ? { ...item, status: "interrupted" } : item));
+            if (pending.threadId) {
+              const items = this.currentTimeline(repository.repositoryId, pending.threadId);
+              this.setThreadItems(repository.repositoryId, pending.threadId, this.endStreaming(items, "interrupted"));
+            }
             this.updateRepository(repository.repositoryId, {
               pending: null,
               draft: repository.draft || pending.prompt,
@@ -1298,12 +1314,11 @@ export class CompanionStore {
       return;
     }
     if (!event.repositoryId || !event.threadId || !this.eventRouteIsCurrent(event)) return;
-    const watermarkKey=`${event.threadId}:${event.providerSegmentId??0}:${event.connectionId??""}:${event.cacheEpoch??""}`;
-    if(["item_started","item_delta","item_completed","activity"].includes(event.kind) && event.sequence<=(this.historyWatermarks.get(watermarkKey)??-1))return;
+    const { repositoryId, threadId } = event;
     const repository = this.repository(event.repositoryId);
     const receivedAt=record(event.payload).perfReceivedAt;
     const rawItemId=record(event.payload).itemId;
-    if(event.kind==="item_delta" && repository.activeThreadId===event.threadId && !this.liveHistory.has(`${event.repositoryId}:${event.threadId}`) && typeof receivedAt==="number" && Number.isFinite(receivedAt) && typeof rawItemId==="string"){
+    if(event.kind==="item_delta" && repository.activeThreadId===event.threadId && !this.liveHistory.has(threadId) && typeof receivedAt==="number" && Number.isFinite(receivedAt) && typeof rawItemId==="string"){
       const itemId=this.historyItemId(event.repositoryId,event.threadId,rawItemId,event);
       requestAnimationFrame(()=>requestAnimationFrame(()=>{
         const article=[...document.querySelectorAll<HTMLElement>("[data-message-id]")].find((node)=>node.dataset.messageId===itemId);
@@ -1313,13 +1328,18 @@ export class CompanionStore {
         }
       }));
     }
-    const items = this.liveHistory.get(`${event.repositoryId}:${event.threadId}`) ?? repository.itemsByThread[event.threadId] ?? [];
+    const items = this.currentTimeline(repositoryId, threadId);
     const pending = repository.pending;
     const matchesPending = Boolean(pending && pending.phase !== "preparing"
       && pending.threadId === event.threadId
       && (!event.connectionId || pending.connectionId === event.connectionId)
       && (!pending.turnId || !event.turnId || pending.turnId === event.turnId));
+    const echo = this.historyEchoes.get(threadId);
+    const bindEchoToTurn = () => {
+      if (matchesPending && echo && echo.item.id === pending?.userItem.id && event.turnId) echo.turnId ??= event.turnId;
+    };
     const progress = (phase: PendingCompanionTurn["phase"]) => {
+      bindEchoToTurn();
       if (matchesPending && pending && (pending.phase !== phase || (!pending.turnId && event.turnId))) this.updateRepository(event.repositoryId!, {
         pending: { ...pending, turnId: event.turnId ?? pending.turnId, phase },
       });
@@ -1330,43 +1350,56 @@ export class CompanionStore {
       const parsedItem = parseTimelineItem(event.payload);
       if (!parsedItem) return;
       const item={...parsedItem,modelId:parsedItem.modelId??event.modelId,id:this.historyItemId(event.repositoryId,event.threadId,parsedItem.id,event)};
-      if (item.activity?.kind === "reasoning") progress(event.kind === "item_started" ? "thinking" : "working");
-      else if (item.kind === "assistant_message") progress(event.kind === "item_completed" ? "working" : item.text ? "responding" : "waiting");
-      if (item.kind === "user_message" && repository.pending && item.text.trim() === repository.pending.prompt) {
-        const optimisticId = `local:${repository.pending.clientTurnId}`;
-        const optimisticIndex = items.findIndex((candidate) => candidate.id === optimisticId);
-        if (optimisticIndex >= 0) {
-          const reconciled = [...items];
-          reconciled[optimisticIndex] = { ...item, modelId: reconciled[optimisticIndex].modelId ?? item.modelId, status: "completed" };
-          this.setThreadItems(event.repositoryId, event.threadId, reconciled);
+      const fromCurrentTurn = echo && (echo.turnId ? echo.turnId === event.turnId : matchesPending);
+      if (item.kind === "user_message") item.status = "completed";
+      if (item.kind === "user_message" && echo && fromCurrentTurn
+        && (!event.connectionId || echo.connectionId === event.connectionId)
+        && (!echo.providerItemId || echo.providerItemId === item.id)
+        && item.text.trim() === echo.item.text) {
+        const local = items.find((entry) => entry.id === echo.item.id);
+        const persisted = items.findIndex((entry) => entry.id === item.id);
+        const boundary = items.findIndex((entry) => entry.id === echo.after);
+        if (local && (persisted < 0 || persisted > boundary)) {
+          bindEchoToTurn();
+          echo.providerItemId = item.id;
+          const reconciled = persisted >= 0
+            ? items.filter((entry) => entry !== local)
+            : items.map((entry) => entry === local ? this.recordItemEvent(preserveItemMetadata(local, item), event) : entry);
+          this.setThreadItems(repositoryId, threadId, reconciled);
           return;
         }
       }
-      this.setThreadItems(event.repositoryId, event.threadId, upsertItem(items, item));
+      if (this.cachedEventCoversItem(threadId, item.id, event)) return;
+      if (item.activity?.kind === "reasoning") progress(event.kind === "item_started" ? "thinking" : "working");
+      else if (item.kind === "assistant_message") progress(event.kind === "item_completed" ? "working" : item.text ? "responding" : "waiting");
+      this.setThreadItems(repositoryId, threadId, this.upsertEventItem(items, item, event));
     } else if (event.kind === "item_delta") {
       const parsedDelta = parseDelta(event.payload);
       if (!parsedDelta) return;
+      bindEchoToTurn();
       const delta={...parsedDelta,itemId:this.historyItemId(event.repositoryId,event.threadId,parsedDelta.itemId,event)};
       const pendingChange=matchesPending && pending && (pending.phase!=="responding" || (!pending.turnId && event.turnId)) ? {pending:{...pending,phase:"responding" as const,turnId:event.turnId??pending.turnId}} : {};
       const existing = items.find((item) => item.id === delta.itemId);
       const next: CompanionTimelineItem = existing
         ? { ...existing, text: `${existing.text}${delta.text}`, status: "streaming" }
         : { id: delta.itemId, kind: "assistant_message", status: "streaming", text: delta.text, activity: null, citations: [], error: null, modelId: event.modelId, createdAt: new Date().toISOString() };
-      this.setThreadItems(event.repositoryId, event.threadId, upsertItem(items, next), pendingChange);
+      this.setThreadItems(repositoryId, threadId, this.upsertEventItem(items, next, event), pendingChange);
     } else if (event.kind === "activity") {
       const activity = parseActivity(event.payload);
       if (!activity || activity.kind === "context") return;
       if (activity.kind === "reasoning") { progress("thinking"); return; }
       if (activity.kind === "runtime") { progress("working"); return; }
       const item: CompanionTimelineItem = { id: this.historyItemId(event.repositoryId,event.threadId,generatedEventItemId(event,"activity"),event), kind: "activity", status: "completed", text: "", activity, citations: [], error: null, createdAt: new Date().toISOString() };
-      this.setThreadItems(event.repositoryId, event.threadId, upsertItem(items, item));
+      if (!this.cachedEventCoversItem(threadId, item.id, event)) {
+        this.setThreadItems(repositoryId, threadId, this.upsertEventItem(items, item, event));
+      }
     } else if (event.kind === "turn_completed") {
       if (!matchesPending) return;
+      bindEchoToTurn();
       const status = record(event.payload).status;
       const interrupted = status === "interrupted";
       const failed = status === "failed";
-      this.setThreadItems(event.repositoryId, event.threadId, items.map((item) => item.status === "streaming"
-        ? { ...item, status: interrupted ? "interrupted" : failed ? "failed" : "completed" } : item));
+      this.setThreadItems(repositoryId, threadId, this.endStreaming(items, interrupted ? "interrupted" : failed ? "failed" : "completed", event));
       this.updateRepository(event.repositoryId, {
         pending: null,
         ...(failed ? { error: { code: "turn_failed", message: typeof record(event.payload).message === "string" ? String(record(event.payload).message) : "The provider could not complete this response.", retryable: true } } : {}),
@@ -1387,13 +1420,41 @@ export class CompanionStore {
           createdAt: new Date().toISOString(),
         };
         const terminal = !warning && matchesPending;
-        this.setThreadItems(event.repositoryId, event.threadId, upsertItem(
-          terminal ? items.map((entry) => entry.status === "streaming" ? { ...entry, status: "failed" as const } : entry) : items,
-          item,
+        this.setThreadItems(repositoryId, threadId, this.upsertEventItem(
+          terminal ? this.endStreaming(items, "failed", event) : items,
+          item, event,
         ));
         if (!warning) this.updateRepository(event.repositoryId, { error, ...(terminal ? { pending: null } : {}) });
       }
     }
+  }
+
+  private recordItemEvent(item: CompanionTimelineItem, event: ItemEvent): CompanionTimelineItem {
+    const { sequence, providerSegmentId, connectionId, providerThreadId, cacheEpoch } = event;
+    this.itemEvents.set(item, { sequence, providerSegmentId, connectionId, providerThreadId, cacheEpoch });
+    return item;
+  }
+
+  private cachedEventCoversItem(threadId: number, id: string, event: ItemEvent): boolean {
+    const coverage = this.historyCoverage.get(threadId);
+    return Boolean(coverage?.itemIds.has(id) && watermarkIncludes(coverage.watermarks, id, event));
+  }
+
+  private upsertEventItem(items: CompanionTimelineItem[], item: CompanionTimelineItem, event: ItemEvent): CompanionTimelineItem[] {
+    const index = items.findIndex((entry) => entry.id === item.id);
+    if (index < 0) return [...items, this.recordItemEvent(item, event)];
+    const next = [...items];
+    next[index] = this.recordItemEvent(preserveItemMetadata(items[index], item), event);
+    return next;
+  }
+
+  private endStreaming(items: CompanionTimelineItem[], status: "completed" | "interrupted" | "failed", event?: ItemEvent): CompanionTimelineItem[] {
+    return items.map((item) => {
+      if (item.status !== "streaming") return item;
+      const updated = { ...item, status };
+      const position = event ?? this.itemEvents.get(item);
+      return position ? this.recordItemEvent(updated, position) : updated;
+    });
   }
 
   private eventRouteIsCurrent(event: CompanionEventEnvelope): boolean {
@@ -1405,21 +1466,33 @@ export class CompanionStore {
       && (!event.driver || thread.provider === event.driver.replace("open_code", "opencode")));
   }
 
-  private applySnapshot(snapshot: CompanionThreadSnapshot): void {
+  private applySnapshot(snapshot: CompanionThreadSnapshot, previousThread: CompanionThread | undefined): void {
     this.flushDelta();
     const repository = this.repository(snapshot.thread.repositoryId);
-    const existingItems = this.liveHistory.get(`${snapshot.thread.repositoryId}:${snapshot.thread.id}`) ?? repository.itemsByThread[snapshot.thread.id] ?? [];
-    const incoming=snapshot.items.map((item)=>({...item,id:this.historyItemId(snapshot.thread.repositoryId,snapshot.thread.id,item.id)}));
-    const items=boundedTimeline(mergeTimelineItems(existingItems,incoming));
-    this.setThreadItems(snapshot.thread.repositoryId, snapshot.thread.id, items, {
-      threads: [snapshot.thread, ...repository.threads.filter((thread) => thread.id !== snapshot.thread.id)],
-      ...threadUsageUpdate(repository, snapshot.thread, snapshot.usage),
+    const { repositoryId, id: threadId, providerConnectionId, providerThreadId } = snapshot.thread;
+    const thread = historyThread(repository, snapshot.thread, previousThread);
+    if (!sameProviderRoute(thread, snapshot.thread)) return;
+    const existing = this.currentTimeline(repositoryId, threadId);
+    // Transport snapshots have raw IDs. When the local page couldn't load, events
+    // for the same provider session can still identify its durable segment.
+    const observed = [...existing.map((item) => this.itemEvents.get(item)), ...(this.queuedEvents.get(threadId) ?? [])];
+    const segmentIds = new Set<number>();
+    for (const event of observed) {
+      if (event?.providerSegmentId && event.connectionId === providerConnectionId && event.providerThreadId === providerThreadId) {
+        segmentIds.add(event.providerSegmentId);
+      }
+    }
+    const route = { connectionId: providerConnectionId, providerThreadId, providerSegmentId: segmentIds.size === 1 ? [...segmentIds][0] : undefined };
+    const incoming = snapshot.items.map((item) => ({
+      ...item, id: this.historyItemId(repositoryId, threadId, item.id, route),
+    }));
+    const segments = repository.segmentsByThread[threadId] ?? [];
+    const items = this.reconcileLatestItems(snapshot.thread, existing, incoming, segments);
+    this.setThreadItems(repositoryId, threadId, items, {
+      threads: [thread, ...repository.threads.filter((entry) => entry.id !== threadId)],
+      ...threadUsageUpdate(repository, thread, snapshot.usage),
     });
-    this.replaceIndexThread(snapshot.thread);
-  }
-
-  private readingEarlierHistory(repositoryId: number, threadId: number): boolean {
-    return Boolean(this.repository(repositoryId).historyPages?.[threadId]?.before && this.liveHistory.has(`${repositoryId}:${threadId}`));
+    this.replaceIndexThread(thread);
   }
 
   private async ensureCachedHistory(repositoryId: number, threadId: number): Promise<void> {
@@ -1427,63 +1500,167 @@ export class CompanionStore {
     const key = `${repositoryId}:${threadId}`;
     const existing = this.initialHistoryRequests.get(key);
     if (existing) return existing;
-    const task = (async () => this.applyCachedSnapshot(await this.readCachedHistory(repositoryId, threadId)))();
+    const task = this.loadHistory(repositoryId, threadId, false);
     this.initialHistoryRequests.set(key, task);
     try { await task; }
     finally { if (this.initialHistoryRequests.get(key) === task) this.initialHistoryRequests.delete(key); }
   }
 
-  private async readCachedHistory(repositoryId: number, threadId: number) {
-    countPerformanceRender("cachedHistoryReads");
-    return this.client.cachedThread(repositoryId, threadId);
+  private currentTimeline(repositoryId: number, threadId: number): CompanionTimelineItem[] {
+    return this.liveHistory.get(threadId)?.items ?? this.repository(repositoryId).itemsByThread[threadId] ?? [];
   }
 
-  private applyCachedSnapshot(snapshot:CompanionCachedThreadSnapshot,mode:"latest"|"earlier"="latest",before:string|null=null):void {
+  private beginHistoryEcho(repositoryId: number, threadId: number, item: CompanionTimelineItem, connectionId: string,
+    change: Partial<RepositoryCompanionState>, newThread = false): void {
+    // Sending deliberately selects the latest window. Later navigation owns its own request.
+    this.historyRequests.delete(threadId);
+    const repository = this.repository(repositoryId);
+    const tail = this.liveHistory.get(threadId);
+    const items = tail?.items ?? repository.itemsByThread[threadId];
+    this.historyEchoes.set(threadId, {
+      item, connectionId, after: items?.at(-1)?.id ?? (items || newThread ? null : undefined), turnId: null,
+    });
+    if (tail) {
+      this.liveHistory.delete(threadId);
+      change = { ...change, historyPages: { ...repository.historyPages, [threadId]: { before: null, older: tail.older } } };
+    }
+    this.setThreadItems(repositoryId, threadId, [...(items ?? []), item], change);
+  }
+
+  private rejectHistoryEcho(repositoryId: number, threadId: number, id: string, change: Partial<RepositoryCompanionState>): void {
+    const request = this.historyRequests.get(threadId);
+    if (request) request.rejectedEchoId = id;
+    this.historyEchoes.delete(threadId);
+    const repository = this.repository(repositoryId);
+    const tail = this.liveHistory.get(threadId);
+    if (tail) tail.items = tail.items.filter((item) => item.id !== id);
+    const visible = (repository.itemsByThread[threadId] ?? []).filter((item) => item.id !== id);
+    this.updateRepository(repositoryId, { ...change, itemsByThread: { ...repository.itemsByThread, [threadId]: visible } });
+    this.retainHistory(repositoryId, threadId, visible);
+  }
+
+  private normalizeLiveItem(item: CompanionTimelineItem, segments: CompanionProviderSegment[]): CompanionTimelineItem {
+    if (item.id.startsWith("local:") || item.id.startsWith("segment:")) return item;
+    const event = this.itemEvents.get(item);
+    if (!event?.providerThreadId) return item;
+    const segment = matchingHistorySegment(segments, event);
+    if (!segment) return item;
+    return this.recordItemEvent({ ...item, id: `segment:${segment.id}:${item.id}` }, { ...event, providerSegmentId: segment.id });
+  }
+
+  private reconcileLatestItems(thread: CompanionThread, existing: CompanionTimelineItem[], incoming: CompanionTimelineItem[],
+    segments: CompanionProviderSegment[], page?: CompanionCachedThreadSnapshot): CompanionTimelineItem[] {
+    const paged = page?.olderCursor !== undefined;
+    const echo = this.historyEchoes.get(thread.id);
+    const normalized = paged ? existing.map((item) => this.normalizeLiveItem(item, segments)) : existing;
+    if (echo) {
+      const currentIndex = existing.findIndex((item) => item.id === echo.providerItemId);
+      if (currentIndex >= 0) echo.providerItemId = normalized[currentIndex].id;
+      if (!echo.providerItemId && echo.turnId && echo.connectionId === thread.providerConnectionId) {
+        const anchorIndex = existing.findIndex((item) => item.id === echo.after);
+        const anchor = anchorIndex >= 0 ? normalized[anchorIndex].id : echo.after;
+        const route = { connectionId: echo.connectionId, providerThreadId: thread.providerThreadId };
+        echo.providerItemId = cachedEchoId(echo, anchor, normalized, incoming, matchingHistorySegment(segments, route), paged);
+      }
+    }
+    // Normalizing a raw ID can collide with a later event that already had a segment.
+    const currentById = new Map(replaceEchoId(normalized, echo).map((item) => [item.id, item]));
+    const watermarks = page?.eventWatermarks ?? {};
+    const streaming = new Set(page?.streamingItemIds ?? []);
+    const cachedItems = replaceEchoId(incoming, echo).map((cached) => {
+      const current = currentById.get(cached.id);
+      if (!current) return cached;
+      const event = this.itemEvents.get(current);
+      const cacheIsAhead = cached.status === "completed" && (current.status === "streaming" || current.status === "interrupted")
+        && cached.text.length > current.text.length && cached.text.startsWith(current.text);
+      const cacheIsBehind = event && !watermarkIncludes(watermarks, current.id, event);
+      const hasNewerLiveContent = (cacheIsBehind && !cacheIsAhead)
+        || (streaming.has(cached.id) && current.status !== "streaming" && current.status !== cached.status);
+      if (!hasNewerLiveContent) return preserveItemMetadata(current, cached);
+      if (current.citations.length || !cached.citations.length || current.text !== cached.text) return current;
+      const withCitations = { ...current, citations: cached.citations };
+      return event ? this.recordItemEvent(withCitations, event) : withCitations;
+    });
+    if (!paged) return mergeTimelineItems([...currentById.values()], cachedItems);
+    return insertUncachedItems(cachedItems, currentById.values(), (item) => {
+      const event = this.itemEvents.get(item);
+      return item.id === (echo?.providerItemId ?? echo?.item.id)
+        || item.status === "streaming"
+        || Boolean(event && !watermarkIncludes(watermarks, item.id, event));
+    });
+  }
+
+  private applyCachedSnapshot(snapshot: CompanionCachedThreadSnapshot, before: string | null, previousThread: CompanionThread | undefined,
+    rejectedEchoId: string | undefined): void {
     countPerformanceRender("cachedHistoryHydrations");
     this.flushDelta();
-    const parsed=parseCompanionCachedThreadSnapshot(snapshot);
-    const repository=this.repository(parsed.thread.repositoryId);
-    const paged=parsed.olderCursor!==undefined;
-    if(paged)this.historyNamespaces.add(parsed.thread.id);
-    for(const [route,sequence] of Object.entries(parsed.eventWatermarks??{}))this.historyWatermarks.set(`${parsed.thread.id}:${route}`,Math.max(sequence,this.historyWatermarks.get(`${parsed.thread.id}:${route}`)??-1));
-    const live=repository.pending?.threadId===parsed.thread.id;
-    const streaming=new Set(parsed.streamingItemIds??[]);
-    const incoming=parsed.items.map((item)=>live&&streaming.has(item.id)?{...item,status:"streaming" as const}:item);
-    const historyKey=`${parsed.thread.repositoryId}:${parsed.thread.id}`;
-    const visibleExisting=repository.itemsByThread[parsed.thread.id]??[];
-    const existing=mode==="latest"?this.liveHistory.get(historyKey)??visibleExisting:visibleExisting;
-    if(mode==="earlier"&&!this.liveHistory.has(historyKey))this.liveHistory.set(historyKey,boundedTimeline(existing));
-    const base=paged&&mode==="latest"?existing.filter((item)=>item.id.startsWith("local:")||(live&&item.status==="streaming")):existing;
-    // An in-flight cache response can predate the last delivered delta and a
-    // runtime interruption. Preserve that longer tail even after pending clears.
-    const protectedIncoming=incoming.map((item)=>{const current=existing.find((entry)=>entry.id===item.id);return current&&((live&&current.status==="streaming")||current.status==="interrupted")&&current.text.startsWith(item.text)&&current.text.length>item.text.length?{...current,citations:item.citations.length?item.citations:current.citations}:item;});
-    const mergedItems=mode==="earlier"?boundedTimeline(mergeTimelineItems(incoming,base),true):boundedTimeline(mergeTimelineItems(base,protectedIncoming,!paged));
-    const items = shareTimelineItems(mergedItems, visibleExisting);
-    if(mode==="latest")this.liveHistory.delete(historyKey);
-    const labels={...(repository.historyProviderOrdinals?.[parsed.thread.id]??{}),...(parsed.providerOrdinals??{})};
-    const retained=new Set(items.map((item)=>item.id));for(const key of Object.keys(labels))if(!retained.has(key))delete labels[key];
-    const mergedSegments=[...new Map([...(repository.segmentsByThread[parsed.thread.id]??[]),...parsed.segments].map((segment)=>[segment.id,segment])).values()].sort((a,b)=>a.ordinal-b.ordinal);
+    const parsed = parseCompanionCachedThreadSnapshot(snapshot);
+    const { repositoryId, id: threadId } = parsed.thread;
+    const repository = this.repository(repositoryId);
+    const paged = parsed.olderCursor !== undefined;
+    const live = repository.pending?.threadId === threadId;
+    const streaming = new Set(parsed.streamingItemIds ?? []);
+    const incoming = parsed.items.filter((item) => item.id !== rejectedEchoId && !(item.kind === "activity" && item.activity?.kind === "context"))
+      .map((item) => live && streaming.has(item.id) ? { ...item, status: "streaming" as const } : item);
+    const visible = repository.itemsByThread[threadId] ?? [];
+    const mergedSegments = [...new Map([...(repository.segmentsByThread[threadId] ?? []), ...parsed.segments]
+      .map((segment) => [segment.id, segment])).values()].sort((a, b) => a.ordinal - b.ordinal);
+    let merged: CompanionTimelineItem[];
+    if (before) {
+      if (!this.liveHistory.has(threadId)) {
+        this.liveHistory.set(threadId, { items: boundedTimeline(visible), older: repository.historyPages?.[threadId]?.older ?? null });
+      }
+      merged = boundedTimeline(mergeTimelineItems(incoming, visible), true);
+    } else {
+      merged = boundedTimeline(this.reconcileLatestItems(parsed.thread, this.currentTimeline(repositoryId, threadId), incoming, mergedSegments, parsed));
+      this.liveHistory.delete(threadId);
+      // Older pages have route watermarks too, but do not cover the current tail.
+      if (paged) {
+        const retained = new Set(merged.map(({ id }) => id));
+        this.historyCoverage.set(threadId, {
+          itemIds: new Set(incoming.map(({ id }) => id).filter((id) => retained.has(id))), watermarks: parsed.eventWatermarks ?? {},
+        });
+      } else {
+        this.historyCoverage.delete(threadId);
+      }
+    }
+    const items = shareTimelineItems(merged, visible);
+    items.forEach((item, index) => {
+      if (item === merged[index]) return;
+      const event = this.itemEvents.get(merged[index]);
+      if (event) this.itemEvents.set(item, event);
+      else if (!before) this.itemEvents.delete(item);
+    });
+    const labels = { ...repository.historyProviderOrdinals?.[threadId], ...parsed.providerOrdinals };
+    const retained = new Set([...items, ...(this.liveHistory.get(threadId)?.items ?? [])].map(({ id }) => id));
+    for (const id of Object.keys(labels)) if (!retained.has(id)) delete labels[id];
+    const ordinalsBySegment = new Map(mergedSegments.map((segment) => [segment.id, segment.ordinal]));
+    for (const id of retained) {
+      const ordinal = ordinalsBySegment.get(historySegmentId(id));
+      if (ordinal !== undefined) labels[id] = ordinal;
+    }
     const retainedOrdinals=new Set(Object.values(labels));
     const latestOrdinal=mergedSegments.at(-1)?.ordinal;
     const segmentWindow=paged?mergedSegments.filter((segment)=>retainedOrdinals.has(segment.ordinal)||segment.ordinal===latestOrdinal):mergedSegments.slice(-256);
-    const oldSegments = repository.segmentsByThread[parsed.thread.id] ?? [];
+    const oldSegments = repository.segmentsByThread[threadId] ?? [];
     const segments = shareArray(segmentWindow.map((segment) => {
       const prior = oldSegments.find((candidate) => candidate.id === segment.id);
       return prior && sameRecord(prior, segment) ? prior : segment;
     }), oldSegments);
-    const ordinals = shareRecord(labels, repository.historyProviderOrdinals?.[parsed.thread.id]);
-    const page = shareRecord({ before, older: parsed.olderCursor ?? null }, repository.historyPages?.[parsed.thread.id]);
-    this.updateRepository(parsed.thread.repositoryId,{
-      threads:[parsed.thread,...repository.threads.filter((thread)=>thread.id!==parsed.thread.id)],
-      itemsByThread:{...repository.itemsByThread,[parsed.thread.id]:items},
-      segmentsByThread:{...repository.segmentsByThread,[parsed.thread.id]:segments},
-      historyProviderOrdinals:{...repository.historyProviderOrdinals,[parsed.thread.id]:ordinals},
-      historyPages:{...repository.historyPages,[parsed.thread.id]:page},
+    const ordinals = shareRecord(labels, repository.historyProviderOrdinals?.[threadId]);
+    const page = shareRecord({ before, older: parsed.olderCursor ?? null }, repository.historyPages?.[threadId]);
+    const thread = historyThread(repository, parsed.thread, previousThread);
+    this.updateRepository(repositoryId,{
+      threads:[thread,...repository.threads.filter((entry)=>entry.id!==threadId)],
+      itemsByThread:{...repository.itemsByThread,[threadId]:items},
+      segmentsByThread:{...repository.segmentsByThread,[threadId]:segments},
+      historyProviderOrdinals:{...repository.historyProviderOrdinals,[threadId]:ordinals},
+      historyPages:{...repository.historyPages,[threadId]:page},
       cached:true,
       ...(repository.activeThreadId===parsed.thread.id?{loaded:true,historyUnavailable:!parsed.providerHistoryAvailable}:{}),
     });
-    this.retainHistory(parsed.thread.repositoryId,parsed.thread.id,items);
-    this.replaceIndexThread(parsed.thread);
+    this.retainHistory(repositoryId,threadId,items);
+    this.replaceIndexThread(thread);
   }
   getPerformanceMetrics(){return {historyCacheEntries:this.historyAccess.size,historyCacheBytes:[...this.historyAccess.values()].reduce((sum,entry)=>sum+entry.bytes,0),deltaBufferRoutes:this.deltaBuffers.size,deltaCadenceRoutes:this.deltaFlushTimes.size,historyInFlightRequests:this.historyRequests.size};}
 
@@ -1496,20 +1673,23 @@ export class CompanionStore {
       metadata = { fields, bytes: JSON.stringify(fields).length * 2 };
       this.historyMetadata.set(key, metadata);
     }
-    this.historyAccess.delete(key);this.historyAccess.set(key,{repositoryId,threadId,bytes:timelineBytes(items)+timelineBytes(this.liveHistory.get(key)??[])+metadata.bytes});
+    this.historyAccess.delete(key);this.historyAccess.set(key,{repositoryId,threadId,bytes:timelineBytes(items)+timelineBytes(this.liveHistory.get(threadId)?.items??[])+metadata.bytes});
     let total=[...this.historyAccess.values()].reduce((sum,entry)=>sum+entry.bytes,0);
     for(const [oldKey,entry] of this.historyAccess){
       if(total<=16*1024*1024 && this.historyAccess.size<=12)break;
       const repository=this.repository(entry.repositoryId);
       if(oldKey===key || repository.pending?.threadId===entry.threadId)continue;
-      this.historyAccess.delete(oldKey);this.historyMetadata.delete(oldKey);this.liveHistory.delete(oldKey);total-=entry.bytes;
+      this.historyAccess.delete(oldKey);this.historyMetadata.delete(oldKey);total-=entry.bytes;
+      this.liveHistory.delete(entry.threadId);
+      this.historyCoverage.delete(entry.threadId);
+      this.historyEchoes.delete(entry.threadId);
+      this.historyRequests.delete(entry.threadId);
       const next={...repository.itemsByThread};delete next[entry.threadId];
       const ordinals={...repository.historyProviderOrdinals};delete ordinals[entry.threadId];
       const segments={...repository.segmentsByThread};delete segments[entry.threadId];
       const pages={...repository.historyPages};delete pages[entry.threadId];
       const usage={...repository.usageByThread};delete usage[entry.threadId];
       const usageAttribution={...repository.usageAttributionByThread};delete usageAttribution[entry.threadId];
-      for(const route of this.historyWatermarks.keys())if(route.startsWith(`${entry.threadId}:`))this.historyWatermarks.delete(route);
       this.updateRepository(entry.repositoryId,{itemsByThread:next,historyProviderOrdinals:ordinals,segmentsByThread:segments,historyPages:pages,usageByThread:usage,usageAttributionByThread:usageAttribution});
     }
   }
@@ -1534,9 +1714,9 @@ export class CompanionStore {
 
   private setThreadItems(repositoryId: number, threadId: number, items: CompanionTimelineItem[], change:Partial<RepositoryCompanionState>={}): void {
     const repository = this.repository(repositoryId);
-    const key=`${repositoryId}:${threadId}`;
-    if(this.liveHistory.has(key)){
-      this.liveHistory.set(key,boundedTimeline(items));
+    const tail = this.liveHistory.get(threadId);
+    if(tail){
+      tail.items = boundedTimeline(items);
       if(Object.keys(change).length)this.updateRepository(repositoryId,change);
       this.retainHistory(repositoryId,threadId,repository.itemsByThread[threadId]??[]);
       return;
@@ -1670,17 +1850,75 @@ function parseError(value: unknown): CompanionErrorInfo | null {
   return typeof error.code === "string" && typeof error.message === "string" && typeof error.retryable === "boolean" ? value as CompanionErrorInfo : null;
 }
 
-function upsertItem(items: CompanionTimelineItem[], item: CompanionTimelineItem): CompanionTimelineItem[] {
-  const index = items.findIndex((candidate) => candidate.id === item.id);
-  if (index < 0) return [...items, item];
-  const next = [...items];
-  const existing = next[index];
-  next[index] = item.kind === "user_message"
-    && existing.kind === "user_message"
-    && existing.modelId
-    ? { ...item, modelId: existing.modelId }
-    : item;
-  return next;
+function historyThread(repository: RepositoryCompanionState, incoming: CompanionThread, previous: CompanionThread | undefined): CompanionThread {
+  const current = repository.threads.find((thread) => thread.id === incoming.id);
+  return current && current !== previous ? current : incoming;
+}
+
+function sameProviderRoute(left: CompanionThread, right: CompanionThread): boolean {
+  return left.providerConnectionId === right.providerConnectionId && left.providerThreadId === right.providerThreadId;
+}
+
+function historySegmentId(id: string): number {
+  return Number(/^segment:(\d+):/.exec(id)?.[1] ?? 0);
+}
+
+function matchingHistorySegment(segments: CompanionProviderSegment[], route: Partial<ItemEvent>): CompanionProviderSegment | undefined {
+  const matches = segments.filter((segment) => (!route.connectionId || segment.connectionId === route.connectionId)
+    && (!route.providerThreadId || segment.providerThreadId === route.providerThreadId));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function watermarkIncludes(watermarks: Record<string, number>, id: string, event: ItemEvent): boolean {
+  const route = `${event.providerSegmentId ?? historySegmentId(id)}:${event.connectionId ?? ""}:${event.cacheEpoch ?? ""}`;
+  return event.sequence <= (watermarks[route] ?? -1);
+}
+
+function cachedEchoId(echo: HistoryEcho, anchor: string | null | undefined, current: CompanionTimelineItem[],
+  incoming: CompanionTimelineItem[], segment: CompanionProviderSegment | undefined, paged: boolean): string | undefined {
+  if (anchor === undefined || incoming.some((item) => item.id === echo.item.id)) return;
+  const boundary = anchor === null ? -1 : incoming.findIndex((item) => item.id === anchor);
+  if (anchor !== null && boundary < 0) return;
+  // Matching text is only useful within the part of the current route added after send.
+  const known = new Set(current.map(({ id }) => id));
+  const candidates = incoming.slice(boundary + 1).filter((item) =>
+    item.kind === "user_message" && !item.id.startsWith("local:") && item.text === echo.item.text
+    && !known.has(item.id) && (!paged || segment?.id === historySegmentId(item.id)));
+  return candidates.length === 1 ? candidates[0].id : undefined;
+}
+
+function replaceEchoId(items: CompanionTimelineItem[], echo: HistoryEcho | undefined): CompanionTimelineItem[] {
+  if (!echo?.providerItemId || !items.some((item) => item.id === echo.item.id)) return items;
+  const id = echo.providerItemId;
+  if (items.some((item) => item.id === id)) return items.filter((item) => item.id !== echo.item.id);
+  return items.map((item) => item.id === echo.item.id ? { ...item, id } : item);
+}
+
+function insertUncachedItems(cached: CompanionTimelineItem[], current: Iterable<CompanionTimelineItem>,
+  keep: (item: CompanionTimelineItem) => boolean): CompanionTimelineItem[] {
+  const cachedIds = new Set(cached.map(({ id }) => id));
+  const before = new Map<string, CompanionTimelineItem[]>();
+  let tail: CompanionTimelineItem[] = [];
+  for (const item of current) {
+    if (!cachedIds.has(item.id)) {
+      if (keep(item)) tail.push(item);
+    } else if (tail.length) {
+      before.set(item.id, tail);
+      tail = [];
+    }
+  }
+  return [...cached.flatMap((item) => [...(before.get(item.id) ?? []), item]), ...tail];
+}
+
+function preserveItemMetadata(previous: CompanionTimelineItem, item: CompanionTimelineItem): CompanionTimelineItem {
+  const citations = item.citations.map((citation) => {
+    if (!citation.stale || citation.label !== Array.from(citation.sourceId).slice(0, 256).join("")) return citation;
+    return previous.citations.find((entry) => entry.sourceId === citation.sourceId) ?? citation;
+  });
+  const modelId = item.kind === "user_message" && previous.kind === "user_message"
+    ? previous.modelId ?? item.modelId : item.modelId;
+  return modelId === item.modelId && citations.every((citation, index) => citation === item.citations[index])
+    ? item : { ...item, citations, modelId };
 }
 
 const timelineWeights = new WeakMap<CompanionTimelineItem, number>();
@@ -1733,23 +1971,14 @@ function shareTimelineItems(next: CompanionTimelineItem[], previous: CompanionTi
     return prior && sameTimelineItem(prior, item) ? prior : item;
   }), previous);
 }
-function mergeTimelineItems(base:CompanionTimelineItem[],incoming:CompanionTimelineItem[],preferExisting=false):CompanionTimelineItem[]{
+function mergeTimelineItems(base:CompanionTimelineItem[],incoming:CompanionTimelineItem[]):CompanionTimelineItem[]{
   const merged=base.filter((item)=>item.kind!=="activity"||item.activity?.kind!=="context");
   const positions=new Map(merged.map((item,index)=>[item.id,index]));
-  const echoes=new Map<string,number[]>();
-  merged.forEach((item,index)=>{if(item.kind==="user_message"&&item.id.startsWith("local:")){const text=item.text.trim();const slots=echoes.get(text)??[];slots.push(index);echoes.set(text,slots);}});
   for(const item of incoming){
     if(item.kind==="activity"&&item.activity?.kind==="context")continue;
-    const exact=positions.get(item.id);
-    const optimistic=exact===undefined&&item.kind==="user_message"&&!item.id.startsWith("local:")?echoes.get(item.text.trim())?.shift():undefined;
-    const index=exact??optimistic;
+    const index=positions.get(item.id);
     if(index!==undefined){
-      const existing=merged[index];const next=preferExisting&&exact!==undefined?existing:item;
-      const citations=next.citations.map((citation)=>{const cached=existing.citations.find((entry)=>entry.sourceId===citation.sourceId);return cached&&citation.stale&&citation.label===Array.from(citation.sourceId).slice(0,256).join("")?cached:citation;});
-      const modelId=item.kind==="user_message"&&existing.kind==="user_message"?existing.modelId??next.modelId:next.modelId;
-      positions.delete(existing.id);positions.set(item.id,index);
-      const candidate = { ...next, citations, modelId };
-      merged[index] = sameTimelineItem(existing, candidate) ? existing : candidate;
+      merged[index] = preserveItemMetadata(merged[index], item);
     }else{positions.set(item.id,merged.length);merged.push(item);}
   }
   return merged;

@@ -1272,6 +1272,440 @@ describe("conversation history reconciliation", () => {
   });
 });
 
+describe("paged Analysis history during a send", () => {
+  type Page = Awaited<ReturnType<CompanionClient["cachedThread"]>>;
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((success, failure) => {
+      resolve = success;
+      reject = failure;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function message(id: string, text: string, kind: "user_message" | "assistant_message"): CompanionTimelineItem {
+    return { id, text, kind, status: "completed", createdAt: "now", activity: null, citations: [], error: null };
+  }
+
+  function pair(number: number, segmentId = 1) {
+    return [
+      message(`segment:${segmentId}:u${number}`, `U${number}`, "user_message"),
+      message(`segment:${segmentId}:a${number}`, `A${number}`, "assistant_message"),
+    ];
+  }
+
+  const prior = [...pair(1), ...pair(2)];
+  const complete = [...prior, ...pair(3)];
+  const olderCursor = "h1:1:100:100";
+  const earlierItems = Array.from({ length: 200 }, (_, index) =>
+    message(`segment:1:old-${index}`, `Older answer ${index}`, "assistant_message"));
+
+  function page(items: CompanionTimelineItem[], older: string | null, threadId = 1, sequence?: number): Page {
+    const segment = {
+      id: threadId, threadId, ordinal: 1, provider: "codex" as const, connectionId: "codex_default",
+      providerThreadId: `provider-${threadId}`, initialModelId: null, lastModelId: null,
+      status: "ready" as const, createdAt: "now", updatedAt: "now", endedAt: null,
+    };
+    return {
+      schemaVersion: 1, thread: thread(1, threadId), segments: [segment], items, providerHistoryAvailable: true,
+      olderCursor: older, providerOrdinals: Object.fromEntries(items.map(({ id }) => [id, 1])),
+      eventWatermarks: sequence === undefined ? {} : { [`${threadId}:codex_default:epoch`]: sequence },
+      streamingItemIds: [],
+    };
+  }
+
+  async function setup(cursor: string | null, initial = prior) {
+    const clientTurn = deferred<string>();
+    const fixture = fakeClient({
+      cachedThread: async () => page(initial, cursor),
+      historyPage: async () => page(earlierItems, null),
+      startTurn: async (request) => {
+        clientTurn.resolve(request.clientTurnId);
+        return { turnId: "turn-1", providerThreadId: `provider-${request.threadId}`, acceptedClientTurnId: request.clientTurnId };
+      },
+    });
+    const store = new CompanionStore(fixture.client);
+    await store.connect();
+    await store.loadGlobal();
+    await store.openRepository(1);
+    const state = () => store.getSnapshot().repositories[1];
+    const items = (threadId = 1) => state().itemsByThread[threadId];
+    function emit(sequence: number, kind: CompanionEventEnvelope["kind"], payload: unknown, threadId = 1, routed = true) {
+      fixture.emit({ ...event(sequence, 1, threadId, kind, payload), providerSegmentId: routed ? threadId : null, cacheEpoch: "epoch" });
+    }
+    function echo(sequence = 1) {
+      emit(sequence, "item_started", message("u3", "U3", "user_message"));
+    }
+    function finish(sequence = 2) {
+      emit(sequence, "item_delta", { itemId: "a3", text: "A" });
+      emit(sequence + 1, "item_completed", message("a3", "A3", "assistant_message"));
+      emit(sequence + 2, "turn_completed", { status: "completed" });
+    }
+    function send(prompt = "U3") {
+      store.setDraft(1, prompt);
+      return store.send(1);
+    }
+    return { store, client: fixture.client, clientTurn: clientTurn.promise, state, items, emit, echo, finish, send, rawEmit: fixture.emit };
+  }
+
+  function heldRead(client: CompanionClient) {
+    const requested = deferred<void>();
+    const response = deferred<Page>();
+    client.cachedThread = () => {
+      requested.resolve();
+      return response.promise;
+    };
+    return { requested: requested.promise, ...response };
+  }
+
+  function expectComplete(items: CompanionTimelineItem[]) {
+    expect(items.map(({ id, text, status }) => [id, text, status]))
+      .toEqual(complete.map(({ id, text, status }) => [id, text, status]));
+  }
+
+  it.each([null, olderCursor])("keeps a post-insert echo after prior turns (olderCursor %s)", async (cursor) => {
+    const { client, clientTurn, echo, finish, items, send, store } = await setup(cursor);
+    const read = heldRead(client);
+    const sending = send();
+    const localId = `local:${await clientTurn}`;
+    await read.requested;
+    read.resolve(page([...prior, message(localId, "U3", "user_message")], cursor));
+    await sending;
+    echo();
+    finish();
+    expectComplete(items());
+
+    client.cachedThread = async () => page(complete, cursor, 1, 4);
+    await store.loadLatestHistory(1, 1);
+    expectComplete(items());
+  });
+
+  it.each([null, olderCursor])("keeps a reconciled prompt when a pre-send read settles late (olderCursor %s)", async (cursor) => {
+    const { client, clientTurn, echo, finish, items, send, store } = await setup(cursor);
+    const read = deferred<Page>();
+    client.cachedThread = vi.fn().mockReturnValueOnce(read.promise).mockImplementation(async () =>
+      page([...prior, message(`local:${await clientTurn}`, "U3", "user_message")], cursor));
+    const refreshing = store.loadLatestHistory(1, 1);
+    await send();
+    echo();
+    read.resolve(page(prior, cursor));
+    await refreshing;
+    finish();
+    expectComplete(items());
+  });
+
+  it.each(["missing", "partial"] as const)("keeps a completed answer over a %s cached answer, then uses the caught-up cache", async (cached) => {
+    const { client, clientTurn, echo, finish, items, send, store } = await setup(null);
+    const read = heldRead(client);
+    const sending = send();
+    const localId = `local:${await clientTurn}`;
+    await read.requested;
+    const cachedAnswer = cached === "partial" ? [{ ...complete[5], text: "A", status: "interrupted" as const }] : [];
+    const lagging = cached === "partial" ? [...prior, complete[4], ...cachedAnswer]
+      : [...prior, message(localId, "U3", "user_message")];
+    echo();
+    finish();
+    expectComplete(items());
+    read.resolve({ ...page(lagging, null, 1, cached === "partial" ? 2 : undefined), streamingItemIds: cachedAnswer.map(({ id }) => id) });
+    await sending;
+    expectComplete(items());
+
+    const citation = { sourceId: "scan:10", kind: "scan" as const, label: "Scan 10", stale: false };
+    client.cachedThread = async () => page([...complete.slice(0, -1), { ...complete[5], citations: [citation] }], null, 1, 4);
+    await store.loadLatestHistory(1, 1);
+    expectComplete(items());
+    expect(items().at(-1)?.citations).toEqual([citation]);
+  });
+
+  it("keeps the models of identical prompts when a cache page contains the new local echo", async () => {
+    const initial = [{ ...prior[0], modelId: "old-model" }, ...prior.slice(1)];
+    const { client, clientTurn, items, send } = await setup(null, initial);
+    client.cachedThread = async () => page([...initial, message(`local:${await clientTurn}`, "U1", "user_message")], null);
+    await send("U1");
+    const localId = `local:${await clientTurn}`;
+    expect(items().filter(({ kind }) => kind === "user_message").map(({ id, modelId }) => [id, modelId]))
+      .toEqual([[prior[0].id, "old-model"], [prior[2].id, undefined], [localId, "fake-model"]]);
+  });
+
+  it("preserves an identical history item recovered while the new prompt is still being prepared", async () => {
+    const { client, items, send, state, store } = await setup(null);
+    const preview = deferred<RepositoryChatContext>();
+    client.previewContext = () => preview.promise;
+    const sending = send("U3");
+    const localId = state().pending?.userItem.id;
+    const recovered = { ...complete[4], modelId: "historical-model" };
+    client.cachedThread = async () => page([...prior, recovered, complete[5]], null);
+    await store.loadLatestHistory(1, 1);
+    const duringPreparation = items();
+    preview.reject(new Error("synthetic preparation failure"));
+    await sending;
+
+    expect(duringPreparation.at(-1)?.id).toBe(localId);
+    expect(items().map(({ id }) => id)).toEqual(complete.map(({ id }) => id));
+    expect(items().find(({ id }) => id === recovered.id)?.modelId).toBe("historical-model");
+  });
+
+  it.each([true, false])("converges first-turn live and cached IDs (explicit segment %s)", async (routed) => {
+    const { client, emit, items, send, store } = await setup(null);
+    const created = await store.createThread(1);
+    const read = heldRead(client);
+    const sending = send();
+    await read.requested;
+    emit(1, "item_started", message("u3", "U3", "user_message"), created.id, routed);
+    emit(2, "item_delta", { itemId: "a3", text: "A" }, created.id, routed);
+    const [user, answer] = pair(3, created.id);
+    const earlyIds = items(created.id).map(({ id }) => id);
+    read.resolve({
+      ...page([user, { ...answer, text: "A", status: "interrupted" }], null, created.id, 2),
+      streamingItemIds: [answer.id],
+    });
+    await sending;
+    if (routed) expect(earlyIds).toEqual([user.id, answer.id]);
+    expect(items(created.id).map(({ id }) => id)).toEqual([user.id, answer.id]);
+  });
+
+  it("keeps one answer when first-turn events acquire a segment before the cache catches up", async () => {
+    const { client, emit, items, send, store } = await setup(null);
+    const created = await store.createThread(1);
+    const read = heldRead(client);
+    const sending = send();
+    await read.requested;
+    emit(1, "item_completed", message("u3", "U3", "user_message"), created.id);
+    emit(2, "item_delta", { itemId: "a3", text: "A" }, created.id, false);
+    emit(3, "item_completed", message("a3", "A3", "assistant_message"), created.id);
+    emit(4, "turn_completed", { status: "completed" }, created.id);
+    const expected = pair(3, created.id);
+    read.resolve(page(expected.slice(0, 1), null, created.id, 1));
+    await sending;
+    expect(items(created.id).map(({ id, text }) => [id, text])).toEqual(expected.map(({ id, text }) => [id, text]));
+  });
+
+  it.each(["applied", "queued"])("keeps first-turn IDs when cache fails and provider history meets %s events", async (delivery) => {
+    const { client, emit, items, send, store } = await setup(null);
+    const created = await store.createThread(1);
+    const provider = deferred<CompanionThreadSnapshot>();
+    const reading = deferred<void>();
+    client.cachedThread = async () => { throw new Error("local read failed"); };
+    client.resumeThread = () => {
+      reading.resolve();
+      return provider.promise;
+    };
+    await send();
+    const live = () => {
+      emit(1, "item_completed", message("u3", "U3", "user_message"), created.id);
+      emit(2, "item_completed", message("a3", "A3", "assistant_message"), created.id);
+      emit(3, "turn_completed", { status: "completed" }, created.id);
+    };
+    if (delivery === "applied") live();
+    const resuming = store.resumeThread(1, created.id);
+    await reading.promise;
+    if (delivery === "queued") live();
+    provider.resolve({ ...snapshot(created), items: [message("u3", "U3", "user_message"), message("a3", "A3", "assistant_message")] });
+    await resuming;
+    expect(items(created.id).map(({ id, text }) => [id, text])).toEqual(pair(3, created.id).map(({ id, text }) => [id, text]));
+  });
+
+  it("does not replace the current echo with a user event from a different turn", async () => {
+    const { client, clientTurn, items, rawEmit, send } = await setup(null, [
+      { ...prior[0], modelId: "old-model" }, ...prior.slice(1),
+    ]);
+    client.cachedThread = async () => { throw new Error("local read failed"); };
+    await send("U1");
+    const localId = `local:${await clientTurn}`;
+    rawEmit({
+      ...event(1, 1, 1, "item_completed", message("u1", "U1", "user_message")),
+      turnId: "old-turn", cacheEpoch: "epoch", providerSegmentId: 1,
+    });
+    expect(items().filter(({ kind }) => kind === "user_message").map(({ id, modelId }) => [id, modelId]))
+      .toEqual([[prior[0].id, "old-model"], [prior[2].id, undefined], [localId, "fake-model"]]);
+  });
+
+  it("does not match an old prompt replayed before the start response supplies the new turn ID", async () => {
+    const { client, items, rawEmit, send } = await setup(null);
+    const entered = deferred<string>();
+    const start = deferred<Awaited<ReturnType<CompanionClient["startTurn"]>>>();
+    client.startTurn = (request) => {
+      entered.resolve(request.clientTurnId);
+      return start.promise;
+    };
+    client.cachedThread = async () => { throw new Error("local read failed"); };
+    const sending = send("U1");
+    const clientTurnId = await entered.promise;
+    rawEmit({
+      ...event(1, 1, 1, "item_completed", message("u1", "U1", "user_message")),
+      turnId: "old-turn", cacheEpoch: "epoch", providerSegmentId: 1,
+    });
+    const pendingIds = items().map(({ id }) => id);
+    start.resolve({ turnId: "turn-1", providerThreadId: "provider-1", acceptedClientTurnId: clientTurnId });
+    await sending;
+    expect(pendingIds).toEqual([...prior.map(({ id }) => id), `local:${clientTurnId}`]);
+  });
+
+  it("keeps a prompt and reply with reused raw IDs in a new provider segment", async () => {
+    const { client, items, rawEmit, send, state, store } = await setup(null);
+    const read = heldRead(client);
+    const sending = send("U1");
+    await read.requested;
+    const updated = { ...thread(1), providerThreadId: "next-session" };
+    rawEmit({ ...event(1, 1, 1, "thread_updated", updated, "next-session"), providerSegmentId: 2, cacheEpoch: "epoch" });
+    rawEmit({ ...event(2, 1, 1, "item_completed", message("a1", "Old-route update", "assistant_message")), providerSegmentId: 1, cacheEpoch: "epoch" });
+    rawEmit({ ...event(3, 1, 1, "item_completed", message("u1", "U1", "user_message"), "next-session"), providerSegmentId: 2, cacheEpoch: "epoch" });
+    rawEmit({ ...event(4, 1, 1, "item_completed", message("a1", "New answer", "assistant_message"), "next-session"), providerSegmentId: 2, cacheEpoch: "epoch" });
+    rawEmit({ ...event(5, 1, 1, "turn_completed", { status: "completed" }, "next-session"), providerSegmentId: 2, cacheEpoch: "epoch" });
+    read.resolve(page(prior, null));
+    await sending;
+    expect(state().threads.find(({ id }) => id === 1)?.providerThreadId).toBe("next-session");
+    expect(items().map(({ id, text }) => [id, text])).toEqual([
+      ...prior.map(({ id, text }) => [id, text]), ["segment:2:u1", "U1"], ["segment:2:a1", "New answer"],
+    ]);
+
+    client.cachedThread = async () => {
+      const cached = page(items(), null);
+      return {
+        ...cached, thread: updated, eventWatermarks: { "2:codex_default:epoch": 5 },
+        segments: [...cached.segments, { ...cached.segments[0], id: 2, ordinal: 2, providerThreadId: "next-session" }],
+      };
+    };
+    await store.loadLatestHistory(1, 1);
+    expect(state().historyProviderOrdinals?.[1]).toMatchObject({ "segment:1:u1": 1, "segment:2:u1": 2 });
+  });
+
+  it("places the live prompt before its reply when a large reply is the entire durable page", async () => {
+    const { client, echo, finish, items, send } = await setup(olderCursor);
+    const read = heldRead(client);
+    const sending = send();
+    await read.requested;
+    echo();
+    finish();
+    read.resolve(page([complete[5]], olderCursor, 1, 4));
+    await sending;
+    expect(items().map(({ id }) => id)).toEqual([complete[4].id, complete[5].id]);
+  });
+
+  it("keeps buffered deltas that extend the cached prefix without adding the prefix twice", async () => {
+    const { client, clientTurn, echo, emit, items, send, store } = await setup(null);
+    client.cachedThread = async () => page([...prior, message(`local:${await clientTurn}`, "U3", "user_message")], null);
+    await send();
+    echo();
+    vi.useFakeTimers();
+    try {
+      emit(2, "item_delta", { itemId: "a3", text: "A" });
+      emit(3, "item_delta", { itemId: "a3", text: "B" });
+      const read = heldRead(client);
+      const refreshing = store.loadLatestHistory(1, 1);
+      await read.requested;
+      emit(4, "item_delta", { itemId: "a3", text: "C" });
+      read.resolve({
+        ...page([...complete.slice(0, -1), { ...complete[5], text: "AB", status: "interrupted" }], null, 1, 3),
+        streamingItemIds: [complete[5].id],
+      });
+      await refreshing;
+      emit(5, "turn_completed", { status: "completed" });
+      expect(items().map(({ id }) => id)).toEqual(complete.map(({ id }) => id));
+      expect(items().at(-1)).toMatchObject({ text: "ABC", status: "completed" });
+    } finally {
+      store.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the older page opened during send and restores the updated live tail on Latest", async () => {
+    const { client, clientTurn, echo, finish, items, send, state, store } = await setup(olderCursor);
+    const read = heldRead(client);
+    const sending = send();
+    const localId = `local:${await clientTurn}`;
+    await read.requested;
+    await store.loadEarlierHistory(1, 1);
+    expect(state().historyPages?.[1].before).toEqual(olderCursor);
+    read.resolve(page([...prior, message(localId, "U3", "user_message")], olderCursor));
+    await sending;
+    echo();
+    finish();
+    expect(state().historyPages?.[1].before).toEqual(olderCursor);
+    expect(items()[0].id).toBe(earlierItems[0].id);
+
+    client.cachedThread = async () => page(complete, olderCursor, 1, 4);
+    await store.loadLatestHistory(1, 1);
+    expectComplete(items());
+  });
+
+  it.each([false, true])("restores Latest on send and rolls back only its rejected echo (browse again %s)", async (browse) => {
+    const { client, items, send, state, store } = await setup(olderCursor);
+    await store.loadEarlierHistory(1, 1);
+    const entered = deferred<string>();
+    const start = deferred<Awaited<ReturnType<CompanionClient["startTurn"]>>>();
+    client.startTurn = (request) => {
+      entered.resolve(request.clientTurnId);
+      return start.promise;
+    };
+    const sending = send();
+    const localId = `local:${await entered.promise}`;
+    const sendView = items();
+    const sendPage = state().historyPages?.[1];
+
+    if (browse) await store.loadEarlierHistory(1, 1);
+    const read = heldRead(client);
+    const refreshing = store.loadLatestHistory(1, 1);
+    await read.requested;
+    store.setDraft(1, "Follow-up draft");
+    start.reject(new Error("synthetic start failure"));
+    await sending;
+    read.resolve(page([...prior, message(localId, "U3", "user_message")], olderCursor));
+    await refreshing;
+
+    expect(sendPage).toEqual({ before: null, older: olderCursor });
+    expect(sendView.map(({ id }) => id)).toEqual([...prior.map(({ id }) => id), localId]);
+    expect(items().map(({ id }) => id)).toEqual(prior.map(({ id }) => id));
+    expect(state().draft).toEqual("Follow-up draft");
+  });
+
+  it.each(["earlier page", "resume failure", "latest page"] as const)("reconciles queued events once during %s", async (scenario) => {
+    const { client, clientTurn, echo, emit, items, send, state, store } = await setup(olderCursor);
+    const provider = deferred<CompanionThreadSnapshot>();
+    const entered = deferred<void>();
+    client.resumeThread = () => {
+      entered.resolve();
+      return provider.promise;
+    };
+    const resume = store.resumeThread(1, 1);
+    await entered.promise;
+    client.cachedThread = async () => page([...prior, message(`local:${await clientTurn}`, "U3", "user_message")], olderCursor);
+    await send();
+    echo();
+    emit(2, "item_delta", { itemId: "a3", text: "A" });
+    if (scenario === "earlier page") {
+      client.historyPage = async () => page(earlierItems, null, 1, 2);
+      await store.loadEarlierHistory(1, 1);
+    } else if (scenario === "latest page") {
+      client.cachedThread = async () => ({
+        ...page([...complete.slice(0, -1), { ...complete[5], text: "A", status: "interrupted" }], olderCursor, 1, 2),
+        streamingItemIds: [complete[5].id],
+      });
+    }
+    if (scenario === "resume failure") provider.reject(new Error("provider resume failed"));
+    else provider.resolve(snapshot(thread(1)));
+    await resume;
+    emit(3, "item_delta", { itemId: "a3", text: "3" });
+    emit(4, "turn_completed", { status: "completed" });
+    expect(state().pending).toBeNull();
+
+    if (scenario === "earlier page") {
+      // Sending from the older window exposes the live tail before any new cache read.
+      const preparing = deferred<RepositoryChatContext>();
+      client.previewContext = () => preparing.promise;
+      const sending = send("Next");
+      const tail = items().slice(0, -1);
+      preparing.reject(new Error("synthetic preparation failure"));
+      await sending;
+      expectComplete(tail);
+    } else {
+      expectComplete(items());
+    }
+  });
+});
+
 it("does not append deltas already included in an atomic native history page",async()=>{
   const fixture=fakeClient({cachedThread:async(repo,id)=>({schemaVersion:1,thread:thread(repo,id),segments:[{id:1,threadId:id,ordinal:1,provider:"codex",connectionId:"codex_default",providerThreadId:`provider-${id}`,initialModelId:null,lastModelId:null,status:"ready",createdAt:"now",updatedAt:"now",endedAt:null}],items:[{id:"segment:1:answer",kind:"assistant_message",status:"completed",text:"abc",activity:null,citations:[],error:null,createdAt:"now"}],providerHistoryAvailable:true,olderCursor:null,providerOrdinals:{"segment:1:answer":1},eventWatermarks:{"1:codex_default:epoch":3},streamingItemIds:[]}),resumeThread:async()=>{throw new Error("offline");}});
   const store=new CompanionStore(fixture.client);await store.connect();await store.loadGlobal();await store.openRepository(1);
