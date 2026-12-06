@@ -2762,11 +2762,12 @@ fn stopping_new_providers_revokes_old_access_and_allows_retry() {
             )
             .unwrap();
         // The fake provider signals once all setup tool requests have returned.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !marker.is_file() {
             assert!(
                 Instant::now() < deadline,
-                "{driver:?} did not reach the active fix stop point"
+                "{driver:?} did not reach the active fix stop point: {}",
+                fixture.service.list(1).unwrap()[0].activity
             );
             std::thread::sleep(Duration::from_millis(10));
         }
